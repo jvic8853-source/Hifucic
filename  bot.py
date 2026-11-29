@@ -7,7 +7,7 @@ TOKEN = "11726691:35iqkiBUJSKCzOhfsM9TSb4GHZOtpLCWmo0"
 BASE_URL = f"https://tapi.bale.ai/bot{TOKEN}"
 
 # ==========================================
-# ⚙️ تغییرات درخواستی (فقط اینا).
+# ⚙️ تغییرات درخواستی (فقط اینا)
 # ==========================================
 CHANNEL_ID = "@uvuvuf"
 CHANNEL_LINK = "https://ble.ir/uvuvuf"
