@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import requests
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from flask import Flask, jsonify
 
 try:
@@ -40,7 +42,9 @@ BCH = int(os.getenv("BACKUP_CHANNEL_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
 MAXP = max(1, int(os.getenv("MAX_BOT_POLLERS", "5")))
 MAXB = min(MAXP, max(1, int(os.getenv("MAX_BOTS", "5"))))
-TMO = (8, 45); PTMO = 30
+TMO = (15, 60); PTMO = 50
+PROXY_URL = os.getenv("PROXY_URL", "").strip()
+
 CH = [("@iofrGimk", "https://ble.ir/iofrGimk"), ("@uvuvuf", "https://ble.ir/uvuvuf"), ("@ibifphi", "https://ble.ir/ibifphi")]
 logging.basicConfig(level="INFO", format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
 log = logging.getLogger("hypersin")
@@ -50,6 +54,9 @@ if not EKEY:
     log.warning("EKEY auto-generated")
 FERN = Fernet(EKEY.encode("ascii") if isinstance(EKEY, str) else EKEY)
 BDIR.mkdir(parents=True, exist_ok=True); DB.parent.mkdir(parents=True, exist_ok=True)
+
+PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+if PROXIES: log.info(f"Using proxy: {PROXY_URL}")
 
 WELCOME = """✨ <b>به ربات‌ساز هایپرسین خوش آمدی</b> ✨
 ━━━━━━━━━━━━━━━━━━
@@ -203,14 +210,17 @@ class Client:
     def __init__(self, t): self.t = t; self.b = f"{API}{t}"
     def call(self, m, p=None, g=False):
         u = f"{self.b}/{m}"
-        try:
-            r = requests.get(u, params=p or {}, timeout=TMO, verify=False) if g else requests.post(u, json=p or {}, timeout=TMO, verify=False)
-            r.raise_for_status(); d = r.json()
-            if not isinstance(d, dict) or not d.get("ok"):
-                raise APIErr(f"{m}: {d.get('description','?') if isinstance(d,dict) else 'bad'}")
-            return d
-        except requests.RequestException as ex: raise APIErr(f"{m}: net") from ex
-        except ValueError as ex: raise APIErr(f"{m}: non-json") from ex
+        for attempt in range(3):
+            try:
+                r = requests.get(u, params=p or {}, timeout=TMO, proxies=PROXIES) if g else requests.post(u, json=p or {}, timeout=TMO, proxies=PROXIES)
+                r.raise_for_status(); d = r.json()
+                if not isinstance(d, dict) or not d.get("ok"):
+                    raise APIErr(f"{m}: {d.get('description','?') if isinstance(d,dict) else 'bad'}")
+                return d
+            except requests.RequestException as ex:
+                if attempt < 2: time.sleep(2 ** attempt); continue
+                raise APIErr(f"{m}: net") from ex
+            except ValueError as ex: raise APIErr(f"{m}: non-json") from ex
     def me(self): return self.call("getMe").get("result", {})
     def updates(self, off=None, t=PTMO, lim=100):
         p = {"timeout": t, "limit": lim}
@@ -267,7 +277,7 @@ SRE = re.compile(r"(توکن|رمز|کلید.?خصوصی|api.?key|پنل.?مال
 def gapgpt(msgs, temp=0.2, mt=1800):
     if not GKEY: raise RuntimeError("GKEY missing")
     r = requests.post(f"{GAP}/chat/completions", headers={"Authorization": f"Bearer {GKEY}", "Content-Type": "application/json"},
-        json={"model": GMODEL, "messages": msgs, "temperature": temp, "max_tokens": mt}, timeout=(10, 70), verify=False)
+        json={"model": GMODEL, "messages": msgs, "temperature": temp, "max_tokens": mt}, timeout=(15, 70), proxies=PROXIES)
     r.raise_for_status(); return r.json()["choices"][0]["message"]["content"]
 
 def jparse(t):
