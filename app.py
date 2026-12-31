@@ -1,1214 +1,2138 @@
 # -*- coding: utf-8 -*-
-from __future__ import annotations
-import copy, json, logging, os, re, signal, tempfile, threading, time, uuid
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+import os, json, time, random, string, threading, gc, re, signal, tempfile, uuid, logging
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Optional, Dict, Any, List
+from concurrent.futures import ThreadPoolExecutor
 import requests
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
-try:
-    from cryptography.fernet import Fernet, InvalidToken
-    CRYPTO = True
-except ImportError:
-    CRYPTO = False
-    import base64
-    class InvalidToken(Exception): pass
-    class Fernet:
-        def __init__(self, k): self.k = k.encode() if isinstance(k, str) else k
-        def encrypt(self, d): return base64.urlsafe_b64encode(d.encode() if isinstance(d, str) else d)
-        def decrypt(self, d):
-            try: return base64.urlsafe_b64decode(d.encode() if isinstance(d, str) else d)
-            except Exception: raise InvalidToken()
-    @staticmethod
-    def _gk(): return base64.urlsafe_b64encode(os.urandom(32)).decode()
-    Fernet.generate_key = _gk
+# ============================ تنظیمات ============================
+TOKEN = os.getenv("BALE_TOKEN", "1566501587:EoMh5LxCnnXKV20CVLieInZqa8u-HIJF-Hc")
+BASE_URL = f"https://tapi.bale.ai/bot{TOKEN}"
+OWNER_ID = str(os.getenv("OWNER_ID", "1530477937"))
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@ovovjbj")
+CHANNEL_LINK = f"https://ble.ir/{CHANNEL_ID.lstrip('@')}"
+CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@uxif8c")
+CHANNEL_2_LINK = f"https://ble.ir/{CHANNEL_2_ID.lstrip('@')}"
+BOT_USERNAME = "Uhugiuubot"
+BOT_LINK = f"https://ble.ir/{BOT_USERNAME}"
+RENDER_URL = os.getenv("RENDER_URL", "").strip()
+WEBHOOK_PATH = "/webhook"
+PORT = int(os.getenv("PORT", 10000))
+DB_FILE = "hypersin_bale_v16.json"
+DB_LOCK = threading.RLock()
+SAVE_PENDING = False
 
-BASE = Path(__file__).resolve().parent
-DB = Path(os.getenv("BOTBUILDER_DB", str(BASE / "botbuilder_db.json")))
-BDIR = Path(os.getenv("BOTS_DATA_DIR", str(BASE / "bots_data")))
-API = os.getenv("BALE_API_ROOT", "https://tapi.bale.ai/bot").rstrip("/")
-TOKEN = os.getenv("BALE_MASTER_TOKEN", "1441473363:OcGeOdpVABK2hliK95JSL-TVJq5ZpAAxRiM").strip()
-OWNER = int(os.getenv("OWNER_ID", "1530477937"))
-GAP = os.getenv("GAPGPT_BASE_URL", "https://api.gapgpt.ir/v1").rstrip("/")
-GKEY = os.getenv("GAPGPT_API_KEY", "sk-l0niilYL0gg8LB4ryhulsV6aEsq6cgetqzGqvWii0xnAOyNp").strip()
-GMODEL = os.getenv("GAPGPT_MODEL", "gpt-4o").strip()
-PAY = os.getenv("BALE_PROVIDER_TOKEN", "WALLET-VOKz82DenabVZaa1").strip()
-EKEY = os.getenv("TOKEN_ENCRYPTION_KEY", "").strip()
-BCH = int(os.getenv("BACKUP_CHANNEL_ID", "0"))
-PORT = int(os.getenv("PORT", "10000"))
-MAXP = max(1, int(os.getenv("MAX_BOT_POLLERS", "5")))
-MAXB = min(MAXP, max(1, int(os.getenv("MAX_BOTS", "5"))))
-TMO = (15, 60); PTMO = 50
-PROXY_URL = os.getenv("PROXY_URL", "").strip()
+INFINITE_COINS = 999999
+START_GIFT = 25
+SEEN_REWARD = 1
+SIN_COST = 1
+INVITE_REWARD = 15
+DAILY_GIFT = 10
+MEMBER_COST = 5
+MEMBER_NORMAL_REWARD = 3
+MEMBER_GUARANTEED_REWARD = 7
+GUARANTEED_HOURS = 48
+GUARANTEED_PENALTY = 7
+GUARANTEED_REFUND = 5
+GUARANTEED_COOLDOWN = 300
+WHEEL_COOLDOWN = 12 * 3600
+TRANSFER_FEE = 2
+MIN_SIN = 15
+MIN_MEMBER = 3
+WHEEL_PRIZES = [
+    {"emoji": "💰", "coins": 25, "weight": 10},
+    {"emoji": "💵", "coins": 20, "weight": 15},
+    {"emoji": "📩", "coins": 10, "weight": 25},
+    {"emoji": "🌟", "coins": 5, "weight": 30},
+    {"emoji": "🎵", "coins": 0, "weight": 15},
+    {"emoji": "🎵", "coins": 0, "weight": 5},
+]
 
-CH = [("@iofrGimk", "https://ble.ir/iofrGimk"), ("@uvuvuf", "https://ble.ir/uvuvuf"), ("@ibifphi", "https://ble.ir/ibifphi")]
-logging.basicConfig(level="INFO", format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
-log = logging.getLogger("hypersin")
-if not TOKEN: raise RuntimeError("TOKEN required")
-if not EKEY:
-    EKEY = Fernet.generate_key().decode("ascii") if CRYPTO else Fernet.generate_key()
-    log.warning("EKEY auto-generated")
-FERN = Fernet(EKEY.encode("ascii") if isinstance(EKEY, str) else EKEY)
-BDIR.mkdir(parents=True, exist_ok=True); DB.parent.mkdir(parents=True, exist_ok=True)
+# ============================ Rate Limiter (طبق مستندات بله) ============================
+# مستندات: 20 پیام/ثانیه سراسری، 1 پیام/ثانیه هر چت، 120 پیام/دقیقه هر چت
+class TokenBucket:
+    def __init__(self, rate, capacity):
+        self.rate = rate; self.capacity = capacity; self.tokens = capacity
+        self.last = time.monotonic(); self.lock = threading.Lock()
+    def consume(self, n=1):
+        with self.lock:
+            now = time.monotonic()
+            self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
+            self.last = now
+            if self.tokens >= n:
+                self.tokens -= n; return True
+            return False
+    def wait_time(self, n=1):
+        with self.lock:
+            now = time.monotonic()
+            self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
+            self.last = now
+            return max(0.0, (n - self.tokens) / self.rate) if self.tokens < n else 0.0
 
-PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
-if PROXIES: log.info(f"Using proxy: {PROXY_URL}")
+GLOBAL_LIMITER = TokenBucket(1.0, 20)  # 20 پیام/ثانیه سراسری
+CHAT_LIMITERS = {}
+CHAT_LIMITER_LOCK = threading.Lock()
 
-WELCOME = """✨ <b>به ربات‌ساز هایپرسین خوش آمدی</b> ✨
-━━━━━━━━━━━━━━━━━━
+def get_chat_limiter(chat_id):
+    with CHAT_LIMITER_LOCK:
+        if chat_id not in CHAT_LIMITERS:
+            CHAT_LIMITERS[chat_id] = TokenBucket(1.0, 2)  # 2 توکن، refill 1/ثانیه
+        return CHAT_LIMITERS[chat_id]
 
-🤖 <b>اینجا می‌تونی هر رباتی که دوست داری بسازی!</b>
-فقط کافیه ایده‌ات رو بگی، بقیه‌اش با ما! 🚀
+# ============================ Store ============================
+def default_user():
+    return {
+        "coins": 0, "joined": False, "got_start_gift": False,
+        "invite_count": 0, "invited_by": None, "username": "",
+        "first_name": "", "last_daily": None, "msg_count": 0,
+        "last_wheel": None, "invite_reward_paid": False,
+        "used_gift_codes": [], "guaranteed_members": {},
+        "last_guaranteed_times": {}, "joined_at": str(datetime.now()),
+        "ban_reason": "", "unban_request_sent": False,
+    }
 
-💡 <b>شعار ما:</b>
-<i>ایده بده، ساختنش با ما</i>
+def default_db():
+    return {
+        "users": {}, "orders": {}, "member_orders": {}, "gift_codes": {},
+        "seen_records": {}, "member_records": {}, "invited_users": {},
+        "order_counter": 0, "member_counter": 0,
+        "stats": {"total_orders": 0, "completed_orders": 0, "deleted_messages": 0,
+            "total_members": 0, "completed_members": 0, "total_transfers": 0,
+            "owner_earnings": 0, "total_coins_spent": 0},
+        "pending_orders": {}, "pending_members": {}, "pending_gift": {},
+        "pending_broadcast": {}, "pending_add_coins": {}, "pending_transfer": {},
+        "pending_coin_setting": {}, "pending_packet": {}, "pending_ban": {},
+        "pending_unban": {}, "pending_admin": {}, "pending_remove_admin": {},
+        "pending_vip": {}, "pending_pm": {}, "pending_execute": {},
+        "pending_support": {}, "pending_support_reply": {}, "pending_user_info": {},
+        "pending_feature": {}, "pending_broadcast_groups": {}, "pending_forward_all": {},
+        "pending_send_to_channel": {}, "pending_poll": {}, "pending_packet_time": {},
+        "pending_channel_post": {}, "pending_unban_request": {},
+        "pending_msg_to_user": {}, "pending_ban_user": {},
+        "coin_packets": {}, "bc_gifts": {}, "banned": [], "admins": [],
+        "vip_users": {}, "support_tickets": {}, "ticket_counter": 0,
+        "group_targets": {}, "admin_warnings": {}, "polls": {}, "poll_counter": 0,
+        "join_banner": {"text": "🔥 **هایپرسین**\n\n👁️ سین بزن | 👥 عضو بگیر\nترکیبی حرفه‌ای بله\n\n🎁 همه‌چی رایگان!\n\n📈 همین الان بیا و کانالتو رشد بده 😎👇\nبدون پول\n\n🔗 داش بیا لینک برای وارد شدن\n"},
+        "scheduled_posts": {},
+        "settings": {
+            "seen_reward": SEEN_REWARD, "sin_cost": SIN_COST, "member_cost": MEMBER_COST,
+            "member_normal_reward": MEMBER_NORMAL_REWARD, "member_guaranteed_reward": MEMBER_GUARANTEED_REWARD,
+            "guaranteed_cost": 10, "transfer_fee": TRANSFER_FEE, "start_gift": START_GIFT,
+            "daily_gift": DAILY_GIFT, "invite_reward": INVITE_REWARD, "wheel_cooldown": WHEEL_COOLDOWN,
+            "guaranteed_hours": GUARANTEED_HOURS, "guaranteed_penalty": GUARANTEED_PENALTY,
+            "guaranteed_refund": GUARANTEED_REFUND, "guaranteed_cooldown": GUARANTEED_COOLDOWN,
+            "normal_member_penalty": 0, "normal_member_hours": 0, "normal_member_coin_penalty": 0,
+            "min_sin": MIN_SIN, "min_member": MIN_MEMBER, "vip_sin": 2, "vip_member_guaranteed": 14,
+            "vip_member_normal": 6, "vip_daily_gift": 20, "vip_invite_reward": 30,
+            "vip_wheel_multiplier": 2,
+        },
+    }
 
-━━━━━━━━━━━━━━━━━━
-📌 <b>از منوی زیر شروع کن:</b>"""
-
-HELP = """📖 <b>راهنمای کامل ربات‌ساز هایپرسین</b>
-━━━━━━━━━━━━━━━━━━
-
-🤖 <b>ساخت ربات جدید:</b>
-۱️⃣ روی «🤖 ساخت ربات» بزن (هزینه: ۵۰ سکه)
-۲️⃣ ۵۰ سکه از حسابت کم می‌شه
-۳️⃣ برو به BotFather توی بله:
-   @botfather
-۴️⃣ دکمه «ساخت ربات» رو بزن
-۵️⃣ اسم و یوزرنیم رباتت رو انتخاب کن
-۶️⃣ توکن رباتت رو کپی کن و همین‌جا بفرست
-۷️⃣ توکن معتبر می‌شه و ایده‌ات رو با توضیح کامل بگو
-۸️⃣ هوش مصنوعی رباتت رو دقیقاً بر اساس ایده‌ات می‌سازه
-
-━━━━━━━━━━━━━━━━━━
-⏰ <b>مدت اعتبار ربات:</b> یک ماه (۳۰ روز)
-🔄 <b>تمدید:</b> با ۵۰ سکه (از دعوت دوستان)
-
-━━━━━━━━━━━━━━━━━━
-💰 <b>چطور سکه به دست بیارم؟</b>
-• فقط از طریق <b>دعوت دوستان</b>!
-• با دعوت هر دوستت، ۲ سکه هدیه بگیر
-• هر نفر فقط یک بار می‌تونه دعوت بشه
-• دوستت باید عضو هر سه کانال اجباری بشه
-
-━━━━━━━━━━━━━━━━━━
-⚠️ <b>نکات مهم و حیاتی:</b>
-
-🔸 <b>هر کاربر فقط یک ربات می‌تونه بسازه</b>
-   اگه رباتت رو حذف کنی، برای ساخت ربات جدید باید <b>دوباره ۵۰ سکه</b> بدی!
-
-🔸 <b>اگه رباتت رو حذف کنی:</b>
-   • رباتت از سرور حذف می‌شه
-   • همه‌ی تنظیمات و کاربران ربات از بین می‌ره
-   • برای ساخت ربات جدید، <b>۵۰ سکه</b> لازمه
-   • باید از اول از منو «ساخت ربات» رو بزنی
-
-🔸 <b>اگه دوستت از کانال خارج بشه:</b>
-   • سکه‌ای که گرفتی پس گرفته می‌شه
-   • حتی اگه سکه‌ات صفر باشه، حساب تو <b>منفی</b> می‌شه
-
-🔸 <b>توکن ربات مثل رمز عبوره:</b>
-   • به هیچ‌کس نده
-   • حتی به پشتیبانی
-
-━━━━━━━━━━━━━━━━━━
-📌 <b>خلاصه:</b>
-• ساخت ربات: ۵۰ سکه
-• تمدید ربات: ۵۰ سکه
-• حذف ربات: ۵۰ سکه دوباره برای ساخت
-• کسب سکه: فقط با دعوت دوستان
-
-━━━━━━━━━━━━━━━━━━
-💡 <i>ایده بده، ساختنش با ما</i>"""
-
-PAY_OK = """✅ <b>پرداخت موفق!</b>
-
-🪙 {coins} سکه اضافه شد.
-💰 موجودی جدید: {new_coins} سکه
-
-🙏 ممنون از استفاده از خدمات هایپرسین."""
-
-CREATE_INS = """برای ساخت ربات:
-۱) برو به BotFather توی بله:
-   @botfather
-۲) «ساخت ربات» رو بزن
-۳) نام و username انتخاب کن
-۴) توکن رو کپی کن و اینجا بفرست
-
-⚠️ توکن مثل رمزه، به کسی نده."""
-
-def utc(): return datetime.now(timezone.utc)
-def iso(d=None): return (d or utc()).isoformat()
-def pdt(v):
-    if not v: return utc()
+def load_db():
     try:
-        d = datetime.fromisoformat(v)
-        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
-    except Exception: return utc()
-
-class Store:
-    def __init__(self, p, df):
-        self.p = p; self.df = df; self.lock = threading.RLock()
-        self.p.parent.mkdir(parents=True, exist_ok=True)
-        if not self.p.exists(): self.write(self.df())
-    def read(self):
-        with self.lock:
-            try:
-                with self.p.open("r", encoding="utf-8") as f:
-                    o = json.load(f)
-                if not isinstance(o, dict): raise ValueError("not dict")
-                return o
-            except FileNotFoundError: return self.df()
-            except Exception: log.exception("read failed"); raise
-    def write(self, o):
-        with self.lock:
-            fd, tmp = tempfile.mkstemp(prefix=self.p.name + ".", suffix=".tmp", dir=str(self.p.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(o, f, ensure_ascii=False, separators=(",", ":"))
-                    f.flush(); os.fsync(f.fileno())
-                try: os.chmod(tmp, 0o600)
-                except OSError: pass
-                os.replace(tmp, self.p)
-                try: os.chmod(self.p, 0o600)
-                except OSError: pass
-            finally:
-                try:
-                    if os.path.exists(tmp): os.unlink(tmp)
-                except OSError: pass
-    def update(self, cb):
-        with self.lock:
-            d = self.read(); r = cb(d); self.write(d); return r
-
-def mdb_default():
-    return {"version": 1, "settings": {"create_cost": 50, "referral_reward": 2, "channels": CH},
-        "users": {}, "states": {}, "referrals": {}, "invitee_used": {},
-        "payments": {}, "gift_codes": {}, "bots": {}, "support_tickets": {},
-        "meta": {"master_offset": None, "master_username": None, "started_at": iso()}, "ledger": []}
-
-MDB = Store(DB, mdb_default)
-
-def bpath(bid): return BDIR / (re.sub(r"[^0-9A-Za-z_-]", "_", str(bid)) + ".json")
-def cdb_default(): return {"version": 1, "users": {}, "last_update": None, "bootstrapped": False, "renewal_visitors": []}
-_CS = {}; _CSL = threading.RLock()
-def cstore(bid):
-    with _CSL:
-        if bid not in _CS: _CS[bid] = Store(bpath(bid), cdb_default)
-        return _CS[bid]
-
-def enc(v): return FERN.encrypt(v.encode()).decode("ascii")
-def dec(v):
-    try: return FERN.decrypt(v.encode("ascii")).decode()
-    except Exception as ex: raise RuntimeError("decrypt failed") from ex
-
-class APIErr(RuntimeError): pass
-class Client:
-    def __init__(self, t): self.t = t; self.b = f"{API}{t}"
-    def call(self, m, p=None, g=False):
-        u = f"{self.b}/{m}"
-        for attempt in range(3):
-            try:
-                r = requests.get(u, params=p or {}, timeout=TMO, proxies=PROXIES) if g else requests.post(u, json=p or {}, timeout=TMO, proxies=PROXIES)
-                r.raise_for_status(); d = r.json()
-                if not isinstance(d, dict) or not d.get("ok"):
-                    raise APIErr(f"{m}: {d.get('description','?') if isinstance(d,dict) else 'bad'}")
+        if os.path.exists(DB_FILE):
+            with open(DB_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                defaults = default_db()
+                for k in defaults:
+                    if k not in d:
+                        d[k] = defaults[k]
+                for k in defaults["settings"]:
+                    if k not in d.get("settings", {}):
+                        d.setdefault("settings", {})[k] = defaults["settings"][k]
                 return d
-            except requests.RequestException as ex:
-                if attempt < 2: time.sleep(2 ** attempt); continue
-                raise APIErr(f"{m}: net") from ex
-            except ValueError as ex: raise APIErr(f"{m}: non-json") from ex
-    def me(self): return self.call("getMe").get("result", {})
-    def updates(self, off=None, t=PTMO, lim=100):
-        p = {"timeout": t, "limit": lim}
-        if off is not None: p["offset"] = off
-        return self.call("getUpdates", p, g=True).get("result", [])
-    def send(self, cid, txt, kb=None, rt=None):
-        txt = str(txt or "")
-        parts = [txt[i:i+3900] for i in range(0, len(txt), 3900)] or [" "]
-        for i, ch in enumerate(parts):
-            p = {"chat_id": int(cid), "text": ch, "parse_mode": "HTML"}
-            if kb and i == len(parts)-1: p["reply_markup"] = kb
-            if rt and i == 0: p["reply_to_message_id"] = int(rt)
-            try: self.call("sendMessage", p)
-            except Exception: log.exception("send failed"); return False
-        return True
-    def invoice(self, cid, title, desc, payload, pv, rial):
-        return self.call("sendInvoice", {"chat_id": int(cid), "title": title[:32],
-            "description": desc[:255], "payload": payload, "provider_token": pv,
-            "currency": "IRR", "prices": [{"label": title[:32], "amount": int(rial)}]}).get("result")
-
-MC = Client(TOKEN)
-def sendm(cid, txt, kb=None, rt=None): return MC.send(cid, txt, kb, rt)
-def ans_cb(cid, txt=None, alert=False):
-    try:
-        p = {"callback_query_id": cid}
-        if txt: p["text"] = txt[:200]
-        if alert: p["show_alert"] = True
-        return MC.call("answerCallbackQuery", p)
-    except Exception as ex: log.warning(f"ans_cb: {ex}"); return None
-
-def rkb(rows, ot=False):
-    return {"keyboard": [[{"text": str(i)} for i in r] for r in rows if r], "resize_keyboard": True, "one_time_keyboard": ot}
-
-def mk(is_o=False):
-    r = [["🤖 ساخت ربات", "📋 ربات‌های من"], ["👥 دعوت دوستان"],
-         ["💰 موجودی", "🎁 کد هدیه"], ["❓ راهنمایی", "💬 پشتیبانی"]]
-    if is_o: r.append(["👑 پنل مالک"])
-    return rkb(r)
-
-OKB = rkb([["📢 پیام همگانی (ربات خودم)", "📢 پیام همگانی (ربات‌های مردم)"],
-    ["📊 آمار", "⚙️ تنظیم سکه"], ["🚫 مسدود کردن کاربر", "✅ رفع مسدودیت کاربر"],
-    ["🚫 مسدود کردن ربات", "✅ رفع مسدودیت ربات"], ["🎁 ساخت کد هدیه", "🤖 حرف زدن با ربات مادر"],
-    ["📋 لیست ربات‌ها", "👥 لیست کاربران"], ["🔙 بازگشت"]])
-
-def send_owner(txt, kb=None): sendm(OWNER, txt, kb or OKB)
-def join_kb():
-    rows = [[{"text": f"📢 عضویت در کانال {i+1}", "url": u}] for i, (_, u) in enumerate(CH)]
-    rows.append([{"text": "✅ عضو شدم", "callback_data": "check_join"}])
-    return {"inline_keyboard": rows}
-
-DRE = re.compile(r"(پورنو|سکس|جنسی|خشونت|قتل|اسلحه|قمار|هک|کلاهبردار|مواد مخدر)", re.I)
-SRE = re.compile(r"(توکن|رمز|کلید.?خصوصی|api.?key|پنل.?مالک|آمار.?کاربران|دیتابیس)", re.I)
-
-def gapgpt(msgs, temp=0.2, mt=1800):
-    if not GKEY: raise RuntimeError("GKEY missing")
-    r = requests.post(f"{GAP}/chat/completions", headers={"Authorization": f"Bearer {GKEY}", "Content-Type": "application/json"},
-        json={"model": GMODEL, "messages": msgs, "temperature": temp, "max_tokens": mt}, timeout=(15, 70), proxies=PROXIES)
-    r.raise_for_status(); return r.json()["choices"][0]["message"]["content"]
-
-def jparse(t):
-    t = t.strip()
-    if t.startswith("```"): t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.I)
-    try: return json.loads(t)
-    except json.JSONDecodeError:
-        m = re.search(r"\{.*\}", t, re.S)
-        if not m: raise ValueError("no json")
-        return json.loads(m.group(0))
-
-def build_cfg(idea):
-    if DRE.search(idea): return {"error": True, "reason": "این نوع ربات قابل ساخت نیست."}
-    sys = (
-        "You are a config generator for a no-code bot builder. Return ONLY valid JSON with keys: name, description, buttons, welcome, auto_replies. "
-        "ALWAYS add professional details (welcome, auto_replies). If idea is short, expand with standard details but DO NOT add buttons not requested. "
-        "If idea is detailed, respect it exactly. No admin panel unless requested. "
-        "Refuse illegal content with {\"error\":true,\"reason\":\"...\"}. "
-        "CRITICAL: You MUST detect and REFUSE any idea that requires an external API (even free APIs). "
-        "Examples of API-dependent bots that MUST be refused: image generators, video generators, voice/audio generators, "
-        "text-to-speech, speech-to-text, chatgpt/gpt chatbots, live translators, face recognition, image analysis, "
-        "weather bots, news bots, crypto/stock bots, payment gateway bots, QR/barcode bots, map/location bots, "
-        "music bots, OCR bots, video call bots, voice chat bots, and ANY bot whose main functionality depends on calling an external service. "
-        "For these, return ONLY {\"error\":true,\"reason\":\"این ایده نیاز به API دارد (حتی رایگان) و در حال حاضر پشتیبانی نمی‌شود. لطفاً ایده‌ی دیگری بده.\"}. "
-        "Also refuse any bot that tries to clone or imitate this bot builder or any AI assistant itself. "
-        "Also refuse any bot whose main purpose is to provide AI chat or general-purpose assistant functionality. "
-        "buttons = Persian strings; every button must have matching auto_replies key."
-    )
-    raw = gapgpt([{"role": "system", "content": sys}, {"role": "user", "content": idea[:5000]}])
-    cfg = jparse(raw)
-    if cfg.get("error"): return {"error": True, "reason": str(cfg.get("reason","نامعتبر"))[:500]}
-    req = {"name","description","buttons","welcome","auto_replies"}
-    if set(cfg) != req or not isinstance(cfg["buttons"], list) or not isinstance(cfg["auto_replies"], dict):
-        raise ValueError("schema invalid")
-    cfg["name"] = str(cfg["name"])[:80]; cfg["description"] = str(cfg["description"])[:1000]
-    cfg["welcome"] = str(cfg["welcome"])[:3000]
-    cfg["buttons"] = [str(x)[:50] for x in cfg["buttons"][:12] if str(x).strip()]
-    cfg["auto_replies"] = {str(k)[:80]: str(v)[:1500] for k, v in list(cfg["auto_replies"].items())[:50]}
-    return cfg
-
-def ai_support(q, cfg=None):
-    if SRE.search(q): return None
-    ctx = "ربات‌ساز هایپرسین: هزینه ساخت طبق پنل، اعتبار یک ماهه."
-    if cfg: ctx += f"\nربات: {cfg.get('name','')}\n{cfg.get('description','')}\n{cfg.get('welcome','')}"
-    sys = "به‌عنوان پشتیبان فقط بر اساس اطلاعات عمومی پاسخ بده. هرگز درباره توکن، پنل، آمار یا کاربران دیگر اطلاعات نده. فارسی کوتاه."
-    return gapgpt([{"role": "system", "content": sys + "\n\n" + ctx}, {"role": "user", "content": q[:2500]}], mt=500)
-
-def ai_master(msg, is_o=False):
-    d = MDB.read(); us = d.get("users",{}); bs = d.get("bots",{})
-    coins = sum(int(u.get("coins",0)) for u in us.values())
-    rev = sum(int(p.get("amount_toman",0)) for p in d.get("payments",{}).values() if p.get("status")=="paid")
-    act = sum(1 for b in bs.values() if b.get("status")=="active" and pdt(b.get("expires_at"))>utc())
-    stats = f"کاربران: {len(us)}\nربات‌ها: {len(bs)}\nفعال: {act}\nدرآمد: {rev:,} تومان\nسکه: {coins}"
-    sys = f"تو ربات مادر هایپرسین هستی، دستیار هوشمند. آمار:\n{stats}\nمالک: {'بله' if is_o else 'خیر'}. فارسی، کوتاه، حرفه‌ای."
-    return gapgpt([{"role":"system","content":sys},{"role":"user","content":msg[:2500]}], mt=800)
-
-def get_u(db, uid, un="", fn=""):
-    k = str(uid)
-    u = db["users"].setdefault(k, {"coins":0,"blocked":False,"opted_in":True,"username":un or "","first_name":fn or "","created_at":iso(),"created_bot":None})
-    if un: u["username"] = un
-    if fn: u["first_name"] = fn
-    return u
-
-def ledger(db, uid, delta, reason, ref=""):
-    db.setdefault("ledger",[]).append({"id":uuid.uuid4().hex[:16],"user_id":int(uid),"delta":int(delta),"reason":reason[:120],"ref":ref[:120],"at":iso()})
-    if len(db["ledger"]) > 20000: del db["ledger"][:5000]
-
-def is_owner(uid): return int(uid) == OWNER
-def is_priv(msg):
-    c = msg.get("chat") or {}; u = msg.get("from") or {}
-    return c.get("type") == "private" and str(c.get("id")) == str(u.get("id"))
-def master_username(): return str(MDB.read().get("meta",{}).get("master_username") or "")
-
-MS_CACHE = {}; MS_LOCK = threading.RLock()
-def ms_status(cl, ch, uid):
-    try: return str(cl.call("getChatMember", {"chat_id": ch, "user_id": int(uid)}).get("result",{}).get("status",""))
-    except Exception as ex: log.warning(f"getChatMember {ch}: {ex}"); return None
-
-def check_mem(uid, force=False):
-    now = time.monotonic()
-    with MS_LOCK:
-        c = MS_CACHE.get(int(uid))
-        if c and not force and now - c[0] < 8: return c[1], c[2]
-    ok = []; err = False
-    for ch, _ in CH:
-        st = ms_status(MC, ch, uid)
-        if st is None: err = True; continue
-        ok.append(st in {"member","administrator","creator","owner","restricted"})
-    r = (len(ok)==len(CH) and all(ok), err)
-    with MS_LOCK: MS_CACHE[int(uid)] = (now, r[0], r[1])
-    return r
-
-def join_msg(): return "برای استفاده، ابتدا عضو هر سه کانال شو:\n👇 روی دکمه‌های زیر بزن و عضو شو:"
-
-def active_bot(db, uid):
-    u = db.get("users",{}).get(str(uid),{}); bid = u.get("created_bot")
-    if not bid: return None
-    m = db.get("bots",{}).get(str(bid))
-    if m and m.get("status")=="active" and pdt(m.get("expires_at"))>utc(): return str(bid), m
-    return None
-
-def bot_count(db): return sum(1 for m in db.get("bots",{}).values() if m.get("status")!="deleted")
-def get_bm(bid): return MDB.read().get("bots",{}).get(str(bid))
-def upd_bm(bid, cb): return MDB.update(lambda d: cb(d["bots"][str(bid)], d) if str(bid) in d.get("bots",{}) else None)
-
-def notify_new_bot(uid, un, bid, bun, cfg):
-    d = MDB.read(); u = d.get("users",{}).get(str(uid),{})
-    tb = len([b for b in d.get("bots",{}).values() if b.get("status")!="deleted"])
-    txt = (f"🤖 <b>ربات جدید ساخته شد!</b>\n━━━━━━━━━━━━━━━━━━\n"
-           f"👤 <b>سازنده:</b> {u.get('first_name','نامشخص')}\n"
-           f"🔗 @{un or 'ندارد'}\n🆔 <code>{uid}</code>\n━━━━━━━━━━━━━━━━━━\n"
-           f"🤖 <b>ربات:</b>\n   • نام: {cfg.get('name','?')}\n   • یوزرنیم: @{bun or '?'}\n"
-           f"   • شناسه: <code>{bid}</code>\n   • توضیح: {cfg.get('description','')[:300]}\n"
-           f"━━━━━━━━━━━━━━━━━━\n📊 کاربران: {len(d.get('users',{})):,} | ربات‌ها: {tb:,}\n"
-           f"🔐 توکن رمزنگاری‌شده در DB.")
-    send_owner(txt)
-
-def credit_ref(inv_id):
-    def m(db):
-        r = db.get("referrals",{}).get(str(inv_id))
-        if not r or r.get("status")!="pending": return None
-        iid = int(r["inviter_id"]); rw = int(db["settings"].get("referral_reward",2))
-        iu = get_u(db, iid); iu["coins"] = int(iu.get("coins",0)) + rw
-        r["status"]="credited"; r["credited_amount"]=rw; r["credited_at"]=iso()
-        ledger(db, iid, rw, "successful_referral", str(inv_id))
-        return iid, rw, int(iu["coins"])
-    res = MDB.update(m)
-    if res:
-        iid, rw, bal = res
-        sendm(iid, f"🎉 <b>دعوت موفق!</b>\n━━━━━━━━━━━━━━━━━━\n✅ دوستت عضو کانال‌ها شد!\n\n🎁 {rw} سکه اضافه شد.\n💰 موجودی: {bal} سکه\n━━━━━━━━━━━━━━━━━━\n💡 دوستان بیشتری دعوت کن!", mk(iid==OWNER))
-
-def reg_ref(db, iid, arg):
-    m = re.fullmatch(r"ref_(\d+)", arg or "")
-    if not m: return
-    inviter = int(m.group(1))
-    if inviter == iid: return
-    if str(iid) in db.get("invitee_used",{}): return
-    if str(inviter) not in db.get("users",{}): return
-    db["invitee_used"][str(iid)] = inviter
-    db["referrals"][str(iid)] = {"inviter_id": inviter, "status":"pending", "created_at": iso(), "credited_amount": 0}
-
-def process_pay(msg, uid):
-    p = msg.get("successful_payment") or {}
-    pl = str(p.get("invoice_payload",""))
-    if not pl: return
-    cid = str(p.get("provider_payment_charge_id") or p.get("telegram_payment_charge_id") or pl)
-    ta = int(p.get("total_amount",-1)); cur = str(p.get("currency",""))
-    def m(db):
-        pend = db.get("payments",{}).get(pl)
-        if not pend or pend.get("status")!="pending": return None
-        if int(pend.get("user_id",-1))!=int(uid): return None
-        if cur!="IRR" or ta!=int(pend.get("amount_rial",-2)):
-            pend["status"]="rejected"; pend["charge_id"]=cid; return None
-        if any(x.get("charge_id")==cid and x.get("status")=="paid" for x in db["payments"].values()): return None
-        u = get_u(db, uid); c = int(pend["coins"]); u["coins"] = int(u.get("coins",0))+c
-        pend.update({"status":"paid","charge_id":cid,"paid_at":iso()})
-        ledger(db, uid, c, "coin_purchase", pl)
-        return c, int(u["coins"]), int(pend["amount_toman"])
-    res = MDB.update(m)
-    if res:
-        c, bal, amt = res
-        sendm(uid, PAY_OK.format(coins=c, new_coins=bal), mk(uid==OWNER))
-        d = MDB.read(); u = d.get("users",{}).get(str(uid),{})
-        txt = (f"💰 <b>خرید سکه جدید</b>\n━━━━━━━━━━━━━━━━━━\n"
-               f"👤 {u.get('first_name','نامشخص')}\n🔗 @{u.get('username','ندارد')}\n🆔 <code>{uid}</code>\n"
-               f"━━━━━━━━━━━━━━━━━━\n🪙 {c:,} سکه\n💵 {amt:,} تومان\n💳 موجودی: {bal:,}\n"
-               f"━━━━━━━━━━━━━━━━━━\n✅ پرداخت موفق")
-        send_owner(txt)
-
-def send_main(uid, txt="منوی اصلی:"): sendm(uid, txt, mk(uid==OWNER))
-
-def start_create(uid):
-    def m(db):
-        u = get_u(db, uid)
-        if active_bot(db, uid): return "already"
-        if bot_count(db) >= MAXB: return "capacity"
-        cost = int(db["settings"].get("create_cost", 50))
-        if int(u.get("coins",0)) < cost: return ("coins", int(u.get("coins",0)), cost)
-        u["coins"] -= cost
-        db["states"][str(uid)] = {"step": "await_bot_token", "charged": cost, "created_at": iso()}
-        ledger(db, uid, -cost, "bot_creation_reservation")
-        return ("ok", int(u["coins"]), cost)
-    res = MDB.update(m)
-    if res == "already":
-        sendm(uid, "⚠️ در حال حاضر یک ربات فعال داری.", mk(uid==OWNER))
-    elif res == "capacity":
-        sendm(uid, "ظرفیت تکمیل شده.", mk(uid==OWNER))
-    elif res[0] == "coins":
-        sendm(uid, f"❌ موجودی کافی نیست.\n💰 {res[1]} سکه\n🪙 هزینه: {res[2]} سکه", mk(uid==OWNER))
-    else:
-        sendm(uid, CREATE_INS, {"inline_keyboard": [
-            [{"text": "🤖 رفتن به BotFather", "url": "https://ble.ir/botfather"}],
-            [{"text": "❌ انصراف", "callback_data": "cancel_create"}],
-        ]})
-
-def refund_create(uid, reason="cancelled"):
-    def m(db):
-        st = db.get("states",{}).get(str(uid),{})
-        if st.get("step") not in {"await_bot_token","await_bot_idea"} or st.get("refunded"): return None
-        amt = int(st.get("charged",0))
-        u = get_u(db, uid); u["coins"] = int(u.get("coins",0)) + amt
-        st["refunded"] = True; db["states"].pop(str(uid), None)
-        ledger(db, uid, amt, reason)
-        return amt, int(u["coins"])
-    res = MDB.update(m)
-    if res:
-        sendm(uid, f"لغو شد و {res[0]} سکه برگشت.\nموجودی: {res[1]} سکه", mk(uid==OWNER))
-
-def handle_token(uid, tok):
-    if len(tok) < 20 or len(tok) > 300 or any(c.isspace() for c in tok):
-        sendm(uid, "توکن قالب معتبر ندارد. دوباره بفرست یا «❌ انصراف».")
-        return
-    try:
-        cl = Client(tok); me = cl.me()
-        bid = str(me.get("id","")); bun = str(me.get("username",""))
-        if not bid or me.get("is_bot") is False: raise ValueError("bad")
     except Exception:
-        sendm(uid, "❌ توکن تأیید نشد."); return
-    def m(db):
-        st = db.get("states",{}).get(str(uid),{})
-        if st.get("step") != "await_bot_token": return False
-        if bid in db.get("bots",{}) and db["bots"][bid].get("status") not in {"deleted"}: return "dup"
-        st.update({"step": "await_bot_idea", "token_enc": enc(tok), "bot_id": bid, "bot_username": bun})
-        return True
-    res = MDB.update(m)
-    if res == "dup": sendm(uid, "این ربات قبلاً اضافه شده."); return
-    if not res: return
-    sendm(uid, f"✅ <b>توکن با موفقیت تأیید شد!</b>\n━━━━━━━━━━━━━━━━━━\n🤖 <b>مشخصات ربات شما:</b>\n   • یوزرنیم: @{bun or '?'}\n   • وضعیت: ✅ آماده برای ساخت\n   • مرحله: ۱ از ۲\n━━━━━━━━━━━━━━━━━━\n📌 <b>مرحله بعدی: نوشتن ایده</b>\n\n💡 حالا نوبت توئه! ایده‌ی رباتت رو با <b>جزئیات کامل</b> بنویس تا هوش مصنوعی دقیقاً همون چیزی که می‌خوای رو بسازه.\n\n📝 <b>چی بنویسم؟</b>\n   • اسم ربات\n   • کار اصلی ربات (چه کاری انجام بده)\n   • دکمه‌هایی که می‌خوای\n   • پیام خوش‌آمدگویی\n   • هر چیز دیگه‌ای که تو ذهنته\n\n━━━━━━━━━━━━━━━━━━\n⚠️ <b>نکته مهم:</b>\nهرچی تو بگی اضافه می‌کنم، چیز دیگه‌ای اضافه نمی‌کنم.\nپس هرچه توضیحات کامل‌تر باشه، ربات بهتری ساخته می‌شه.\n━━━━━━━━━━━━━━━━━━\n📝 <b>ایده‌ات رو بنویس:</b>")
+        pass
+    return default_db()
 
-def handle_idea(uid, idea, mfrom):
-    if re.search(r"ربات\s*(مثل\s*خودت|شبیه\s*خودت)", idea, re.I):
-        sendm(uid, "😅 نمی‌تونم رباتی مثل خودم بسازم! یه ایده دیگه بده."); return
-    if DRE.search(idea):
-        sendm(uid, "این ایده قابل ساخت نیست. کاربرد امن بده."); return
-    sendm(uid, "⏳ در حال طراحی با AI…")
-    try: cfg = build_cfg(idea)
-    except Exception:
-        log.exception("ai cfg fail"); sendm(uid, "ساخت تنظیمات ناموفق. دوباره بگو."); return
-    if cfg.get("error"):
-        sendm(uid, f"❌ امکان ساخت نیست.\nدلیل: {cfg.get('reason','?')}"); return
-    def m(db):
-        st = db.get("states",{}).get(str(uid),{})
-        if st.get("step") != "await_bot_idea": return None
-        bid = str(st["bot_id"]); u = get_u(db, uid)
-        if active_bot(db, uid):
-            rf = int(st.get("charged",0)); u["coins"] += rf
-            db["states"].pop(str(uid), None); ledger(db, uid, rf, "refund_existing")
-            return {"error": "already"}
-        te = st["token_enc"]; now = utc()
-        meta = {"bot_id": bid, "owner_id": uid, "owner_username": (mfrom.get("username") or ""),
-                "username": st.get("bot_username",""), "name": cfg["name"],
-                "description": cfg["description"], "config": cfg, "token_enc": te,
-                "status": "active", "created_at": iso(now), "expires_at": iso(now+timedelta(days=30)),
-                "ai_mode": "translator" if re.search(r"ترجمه|مترجم|translate", idea, re.I) else "none",
-                "idea": idea[:2000], "blocked_reason": "", "renewal_alert_sent": False}
-        db["bots"][bid] = meta; u["created_bot"] = bid; db["states"].pop(str(uid), None)
-        return {"ok": True, "bot_id": bid, "username": meta["username"], "token_enc": te, "meta": meta, "cfg": cfg}
-    res = MDB.update(m)
-    if not res:
-        sendm(uid, "فرآیند منقضی شد. دوباره شروع کن.", mk(uid==OWNER)); return
-    if res.get("error"):
-        sendm(uid, "ربات دیگری ثبت شده؛ رزرو برگشت.", mk(uid==OWNER)); return
-    cstore(res["bot_id"]).write(cdb_default())
-    exp = pdt(res["meta"]["expires_at"])
-    sendm(uid, f"🎉 <b>تبریک! ربات شما با موفقیت ساخته شد!</b>\n━━━━━━━━━━━━━━━━━━\n🤖 <b>اطلاعات ربات:</b>\n   • یوزرنیم: @{res['username'] or '?'}\n   • نام: {res['cfg'].get('name','?')}\n   • توضیحات: {res['cfg'].get('description','')}\n━━━━━━━━━━━━━━━━━━\n⏰ <b>مدت اعتبار:</b> ۳۰ روز\n📅 <b>تاریخ انقضا:</b> {exp.strftime('%Y-%m-%d')}\n━━━━━━━━━━━━━━━━━━\n💡 ربات شما الان آماده استفاده‌ست!\nمی‌تونی توی بله آیدی رباتت رو جستجو کنی و باهاش چت کنی.\n━━━━━━━━━━━━━━━━━━\n⚠️ <b>یادآوری:</b>\n• هر کاربر فقط یک ربات می‌تونه بسازه\n• بعد از ۳۰ روز، ربات غیرفعال می‌شه\n• برای تمدید، ۵۰ سکه لازمه\n\n🎯 <i>ایده بده، ساختنش با ما!</i>", mk(uid==OWNER))
-    notify_new_bot(uid, str(mfrom.get("username","")), res["bot_id"], res["username"], res["cfg"])
-    ensure_worker(res["bot_id"])
+db = load_db()
 
-def show_my_bots(uid):
-    db = MDB.read(); entry = active_bot(db, uid)
-    if not entry:
-        sendm(uid, "هنوز ربات فعالی نداری.", mk(uid==OWNER)); return
-    bid, meta = entry; exp = pdt(meta.get("expires_at"))
-    st = "فعال" if meta.get("status")=="active" and exp > utc() else "منقضی"
-    sendm(uid, f"🤖 <b>ربات‌های من</b>\n━━━━━━━━━━━━━━━━━━\n🤖 @{meta.get('username') or bid}\n📝 {meta.get('description','')}\n📌 وضعیت: {st}\n⏰ انقضا: {exp.strftime('%Y-%m-%d %H:%M UTC')}", rkb([["🗑 حذف ربات"], ["🔙 بازگشت"]]))
+def save_db_async():
+    global SAVE_PENDING
+    SAVE_PENDING = True
 
-def delete_user_bot(uid):
-    def m(db):
-        u = db.get("users",{}).get(str(uid),{})
-        bid = u.get("created_bot")
-        if not bid: return None
-        meta = db.get("bots",{}).get(str(bid))
-        if not meta or meta.get("status")=="deleted": return None
-        meta["status"]="deleted"; meta["deleted_at"]=iso(); meta["token_enc"]=""
-        u["created_bot"]=None; return bid
-    bid = MDB.update(m)
-    if bid:
-        sendm(uid, f"🗑 <b>ربات حذف شد!</b>\n━━━━━━━━━━━━━━━━━━\n⚠️ برای ساخت ربات جدید، <b>۵۰ سکه</b> لازمه.\n\n━━━━━━━━━━━━━━━━━━\n💡 ایده بده، ساختنش با ما", mk(uid==OWNER))
+def save_worker():
+    global SAVE_PENDING
+    while True:
+        if SAVE_PENDING:
+            with DB_LOCK:
+                try:
+                    tmp = DB_FILE + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(db, f, ensure_ascii=False)
+                    os.replace(tmp, DB_FILE)
+                    SAVE_PENDING = False
+                except Exception:
+                    pass
+        time.sleep(1)
 
-def redeem_gift(uid, code):
-    code = code.strip().upper()
-    def m(db):
-        g = db.get("gift_codes",{}).get(code)
-        if not g or not g.get("active", True): return ("invalid",)
-        if uid in g.get("used_by",[]) or str(uid) in g.get("used_by",[]): return ("used",)
-        if int(g.get("used",0)) >= int(g.get("capacity",0)): return ("full",)
-        g.setdefault("used_by",[]).append(uid); g["used"] = int(g.get("used",0))+1
-        u = get_u(db, uid); c = int(g["coins"]); u["coins"] = int(u.get("coins",0))+c
-        ledger(db, uid, c, "gift_code", code)
-        return ("ok", c, int(u["coins"]))
-    res = MDB.update(m)
-    if res[0]=="ok": sendm(uid, f"🎁 کد هدیه پذیرفته شد!\n{res[1]} سکه اضافه شد.\nموجودی: {res[2]}", mk(uid==OWNER))
-    elif res[0]=="used": sendm(uid, "قبلاً استفاده کرده‌ای.", mk(uid==OWNER))
-    elif res[0]=="full": sendm(uid, "ظرفیت کد تمام شده.", mk(uid==OWNER))
-    else: sendm(uid, "کد معتبر نیست.", mk(uid==OWNER))
+def save_db():
+    save_db_async()
 
-def create_ticket(uid, q):
-    tid = uuid.uuid4().hex[:8].upper()
-    MDB.update(lambda d: d["support_tickets"].__setitem__(tid, {"ticket_id": tid, "user_id": uid, "question": q[:3000], "status": "open", "created_at": iso()}))
-    sendm(uid, "✅ <b>پیام شما با موفقیت ارسال شد!</b>\n\n📩 تیکت شما در صف بررسی قرار گرفت.\n⏳ به زودی توسط پشتیبانی پاسخ داده می‌شود.\n\n🙏 <i>از صبر شما سپاسگزاریم.</i>", mk(uid==OWNER))
-    d = MDB.read(); u = d.get("users",{}).get(str(uid),{})
-    txt = (f"📩 <b>تیکت پشتیبانی جدید</b>\n━━━━━━━━━━━━━━━━━━\n"
-           f"🎫 <b>شماره تیکت:</b> <code>#{tid}</code>\n"
-           f"👤 <b>نام کاربر:</b> {u.get('first_name','نامشخص')}\n"
-           f"🔗 <b>یوزرنیم:</b> @{u.get('username','ندارد')}\n"
-           f"🆔 <b>آیدی عددی:</b> <code>{uid}</code>\n"
-           f"━━━━━━━━━━━━━━━━━━\n📝 <b>متن پیام:</b>\n{q[:2500]}\n"
-           f"━━━━━━━━━━━━━━━━━━\n💡 <i>برای پاسخ، یکی از دکمه‌های زیر را انتخاب کن:</i>")
-    kb = {"inline_keyboard": [[
-        {"text": "✍️ جواب دادن (خودم)", "callback_data": f"sup_h_{tid}"},
-        {"text": "🤖 جواب دادن (هوش مصنوعی)", "callback_data": f"sup_a_{tid}"},
-    ]]}
-    send_owner(txt, kb)
+# ============================ Helpers ============================
+def get_user(user_id):
+    uid = str(user_id)
+    with DB_LOCK:
+        if uid not in db["users"]:
+            db["users"][uid] = default_user()
+            save_db_async()
+        return db["users"][uid]
 
-def deliver_sup(ticket, reply):
-    uid = int(ticket["user_id"])
-    sendm(uid, f"💬 <b>پاسخ پشتیبانی هایپرسین</b>\n━━━━━━━━━━━━━━━━━━\n\n📩 <b>سوال شما:</b>\n<i>{ticket['question']}</i>\n\n━━━━━━━━━━━━━━━━━━\n✅ <b>پاسخ پشتیبانی:</b>\n{reply}\n\n━━━━━━━━━━━━━━━━━━\n🙏 <i>با تشکر از اعتماد شما به هایپرسین</i>", mk(uid==OWNER))
-    MDB.update(lambda d: d.get("support_tickets",{}).get(ticket["ticket_id"],{}).update({"status":"answered","answered_at":iso(),"reply":reply[:3000]}))
+def add_coins(user_id, amount):
+    with DB_LOCK:
+        get_user(user_id)["coins"] += amount
+    save_db_async()
 
-def newest_ticket():
-    ts = [t for t in MDB.read().get("support_tickets",{}).values() if t.get("status")=="open"]
-    ts.sort(key=lambda t: t.get("created_at",""), reverse=True)
-    return ts[0] if ts else None
-
-def set_ost(step, extra=None):
-    st = {"step": step, "created_at": iso()}
-    if extra: st.update(extra)
-    MDB.update(lambda d: d.setdefault("states",{}).__setitem__(str(OWNER), st))
-
-def clr_st(uid): MDB.update(lambda d: d.get("states",{}).pop(str(uid), None))
-
-def owner_stats():
-    d = MDB.read(); us = d.get("users",{}); bs = d.get("bots",{})
-    pd = sum(1 for p in d.get("payments",{}).values() if p.get("status")=="paid")
-    rv = sum(int(p.get("amount_toman",0)) for p in d.get("payments",{}).values() if p.get("status")=="paid")
-    co = sum(int(u.get("coins",0)) for u in us.values())
-    ac = sum(1 for b in bs.values() if b.get("status")=="active" and pdt(b.get("expires_at"))>utc())
-    return f"📊 <b>آمار سامانه</b>\n━━━━━━━━━━━━━━━━━━\n👥 کاربران: {len(us)}\n🤖 ربات‌ها: {len(bs)}\n✅ فعال: {ac}\n💳 پرداخت‌ها: {pd}\n💰 درآمد: {rv:,} تومان\n🪙 سکه: {co}"
-
-def list_bots_txt():
-    bs = MDB.read().get("bots",{})
-    if not bs: return "📋 لیست ربات‌های ساخته‌شده\n━━━━━━━━━━━━━━━━━━\n\nهیچ رباتی ثبت نشده است."
-    lines = ["📋 <b>لیست ربات‌های ساخته‌شده</b>", "━━━━━━━━━━━━━━━━━━", ""]
-    ac = 0
-    for i, (bid, meta) in enumerate(list(bs.items())[-80:], 1):
-        is_act = meta.get("status")=="active" and pdt(meta.get("expires_at"))>utc()
-        if is_act: ac += 1
-        lines.append(f"🤖 <b>ربات شماره {i}</b>")
-        lines.append(f"   • یوزرنیم: @{meta.get('username') or 'ندارد'}")
-        lines.append(f"   • شناسه: {bid}")
-        lines.append(f"   • مالک: {meta.get('owner_id')}")
-        lines.append(f"   • وضعیت: {'✅ فعال' if is_act else '❌ غیرفعال'}")
-        lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━")
-    lines.append(f"📊 مجموع: {len(bs)} ربات | ✅ فعال: {ac}")
-    return "\n".join(lines)
-
-def list_users_txt():
-    us = MDB.read().get("users",{})
-    if not us: return "👥 لیست کاربران\n━━━━━━━━━━━━━━━━━━\n\nکاربری ثبت نشده است."
-    lines = ["👥 <b>لیست کاربران</b>", "━━━━━━━━━━━━━━━━━━", ""]
-    for i, (uid, u) in enumerate(list(us.items())[-100:], 1):
-        bl = u.get("blocked", False)
-        lines.append(f"👤 <b>کاربر شماره {i}</b>")
-        lines.append(f"   • نام: {u.get('first_name','نامشخص')}")
-        lines.append(f"   • یوزرنیم: @{u.get('username') or 'ندارد'}")
-        lines.append(f"   • آیدی عددی: {uid}")
-        lines.append(f"   • سکه: {u.get('coins',0)}")
-        lines.append(f"   • وضعیت: {'🚫 مسدود' if bl else '✅ عادی'}")
-        lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━")
-    lines.append(f"📊 مجموع: {len(us)} کاربر")
-    return "\n".join(lines)
-
-SEND_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bc")
-
-def bc_master(txt):
-    us = MDB.read().get("users",{})
-    tgts = [int(uid) for uid, u in us.items() if u.get("opted_in", True) and not u.get("blocked")]
-    def t():
-        s = 0
-        for uid in tgts:
-            if sendm(uid, txt, mk(uid==OWNER)): s += 1
-            time.sleep(0.1)
-        log.info(f"bc_master: {s}/{len(tgts)}")
-    SEND_POOL.submit(t)
-    send_owner(f"📢 <b>پیام همگانی در صف ارسال قرار گرفت</b>\n━━━━━━━━━━━━━━━━━━\n👥 کاربران هدف: {len(tgts):,}\n📤 وضعیت: در حال ارسال...")
-
-def bc_child(txt):
-    bs = MDB.read().get("bots",{})
-    tgts = []
-    for bid, meta in bs.items():
-        if meta.get("status") not in {"active","expired"}: continue
-        try:
-            tok = dec(meta.get("token_enc",""))
-            cd = cstore(bid).read()
-            for uid, u in cd.get("users",{}).items():
-                if u.get("opted_in", True): tgts.append((tok, int(uid), bid))
-        except Exception: log.exception("bc_child prep")
-    def t():
-        s = 0
-        for tok, uid, bid in tgts:
-            if Client(tok).send(uid, txt): s += 1
-            time.sleep(0.1)
-        log.info(f"bc_child: {s}/{len(tgts)}")
-    SEND_POOL.submit(t)
-    send_owner(f"📢 <b>پیام همگانی در صف ارسال قرار گرفت</b>\n━━━━━━━━━━━━━━━━━━\n👥 کاربران هدف: {len(tgts):,}\n📤 وضعیت: در حال ارسال...")
-
-def owner_action(uid, txt):
-    if not is_owner(uid): return False
-    if txt == "👑 پنل مالک":
-        clr_st(uid); sendm(uid, "👑 <b>پنل مدیریت</b>", OKB); return True
-    if txt == "🔙 بازگشت":
-        clr_st(uid); sendm(uid, "به منوی اصلی برگشتی.", mk(True)); return True
-    if txt == "📊 آمار":
-        clr_st(uid); sendm(uid, owner_stats(), OKB); return True
-    if txt == "📋 لیست ربات‌ها":
-        clr_st(uid); sendm(uid, list_bots_txt(), OKB); return True
-    if txt == "👥 لیست کاربران":
-        clr_st(uid); sendm(uid, list_users_txt(), OKB); return True
-    if txt == "📢 پیام همگانی (ربات خودم)":
-        set_ost("bc_master"); sendm(uid, "متن پیام همگانی:", rkb([["🔙 بازگشت"]])); return True
-    if txt == "📢 پیام همگانی (ربات‌های مردم)":
-        set_ost("bc_child"); sendm(uid, "متن پیام همگانی:", rkb([["🔙 بازگشت"]])); return True
-    if txt == "⚙️ تنظیم سکه":
-        clr_st(uid)
-        d = MDB.read()
-        txt2 = (f"⚙️ <b>تنظیمات سکه</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                f"💰 هزینه ساخت ربات: {d['settings'].get('create_cost',50)} سکه\n"
-                f"🎁 پاداش دعوت: {d['settings'].get('referral_reward',2)} سکه\n\n"
-                f"━━━━━━━━━━━━━━━━━━\n👇 یک گزینه را انتخاب کن:")
-        kb = {"inline_keyboard": [
-            [{"text": "✏️ تغییر هزینه ساخت", "callback_data": "ost_cost"}, {"text": "✏️ تغییر پاداش دعوت", "callback_data": "ost_rew"}],
-            [{"text": "🔙 بازگشت", "callback_data": "back_owner"}],
-        ]}
-        sendm(uid, txt2, kb); return True
-    if txt == "🚫 مسدود کردن کاربر":
-        set_ost("block_u"); sendm(uid, "🚫 <b>مسدود کردن کاربر</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 آیدی عددی کاربر را بفرست:\n\n💡 مثال: <code>1530477937</code>", rkb([["🔙 بازگشت"]])); return True
-    if txt == "✅ رفع مسدودیت کاربر":
-        set_ost("unblock_u"); sendm(uid, "✅ <b>رفع مسدودیت کاربر</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 آیدی عددی کاربر را بفرست:", rkb([["🔙 بازگشت"]])); return True
-    if txt == "🚫 مسدود کردن ربات":
-        set_ost("block_b_id")
-        sendm(uid, "🚫 <b>مسدود کردن ربات</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 لطفاً <b>شناسه ربات</b> را بفرست:\n\n💡 مثال:\n<code>375058363</code>\n\n━━━━━━━━━━━━━━━━━━\n⚠️ در مرحله بعد، دلیل مسدودسازی را می‌پرسیم.", rkb([["🔙 بازگشت"]])); return True
-    if txt == "✅ رفع مسدودیت ربات":
-        set_ost("unblock_b"); sendm(uid, "✅ <b>رفع مسدودیت ربات</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 شناسه ربات را بفرست:", rkb([["🔙 بازگشت"]])); return True
-    if txt == "🎁 ساخت کد هدیه":
-        set_ost("gift_cap")
-        sendm(uid, "🎁 <b>ساخت کد هدیه</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 مرحله ۱ از ۲: <b>ظرفیت کد</b> را وارد کن\n(تعداد نفراتی که می‌توانند استفاده کنند)\n\n💡 مثال: 10\n\n━━━━━━━━━━━━━━━━━━\n⚠️ برای لغو «🔙 بازگشت» بزن.", rkb([["🔙 بازگشت"]])); return True
-    if txt == "🤖 حرف زدن با ربات مادر":
-        set_ost("owner_chat")
-        sendm(uid, "💬 <b>حالت گفت‌وگو با ربات مادر فعال شد.</b>\n\nهر پیامی بفرستی، ربات مادر جواب می‌ده.\nبرای خروج «🔙 بازگشت» را بزن.", rkb([["🔙 بازگشت"]])); return True
-    if txt == "✍️ جواب دادن (خودم)":
-        t = newest_ticket()
-        if not t: sendm(uid, "تیکت بازی نیست.", OKB); return True
-        set_ost("sup_manual", {"ticket_id": t["ticket_id"]})
-        sendm(uid, f"✍️ <b>پاسخ تیکت #{t['ticket_id']}</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 جوابت را بنویس:", rkb([["🔙 بازگشت"]])); return True
-    if txt == "🤖 جواب دادن (هوش مصنوعی)":
-        t = newest_ticket()
-        if not t: sendm(uid, "تیکت بازی نیست.", OKB); return True
-        try: ans = ai_support(t["question"])
-        except Exception: log.exception("ai sup"); ans = None
-        if ans is None:
-            sendm(int(t["user_id"]), "برای این پرسش، پشتیبانی انسانی پاسخ می‌دهد.", mk())
-            sendm(uid, f"⚠️ پاسخ خودکار برای #{t['ticket_id']} ارسال نشد.", OKB)
-        else:
-            deliver_sup(t, ans); sendm(uid, f"پاسخ AI برای #{t['ticket_id']} ارسال شد.", OKB)
-        return True
-    return False
-
-def owner_cb(uid, data, cid):
-    if data == "back_owner":
-        clr_st(uid); ans_cb(cid); sendm(uid, "👑 <b>پنل مدیریت</b>", OKB); return
-    if data == "back_main":
-        ans_cb(cid); send_main(uid); return
-    if data == "check_join":
-        joined, err = check_mem(uid, force=True)
-        if joined:
-            ans_cb(cid, "✅ عضویت تأیید شد!"); credit_ref(uid)
-            send_main(uid, "✅ <b>عضویتت تأیید شد!</b>\n━━━━━━━━━━━━━━━━━━\n\n🎉 حالا می‌تونی از ربات‌ساز هایپرسین استفاده کنی!\n\n" + WELCOME)
-        else: ans_cb(cid, "هنوز عضو نشدی!", True)
-        return
-    if data == "cancel_create":
-        ans_cb(cid); refund_create(uid); return
-    if data == "ost_cost":
-        ans_cb(cid); set_ost("set_cost")
-        cur = MDB.read()["settings"].get("create_cost",50)
-        sendm(uid, f"✏️ <b>تغییر هزینه ساخت ربات</b>\n━━━━━━━━━━━━━━━━━━\n\n💰 هزینه فعلی: {cur} سکه\n\n📝 هزینه جدید را وارد کن (به سکه):", rkb([["🔙 بازگشت"]])); return
-    if data == "ost_rew":
-        ans_cb(cid); set_ost("set_rew")
-        cur = MDB.read()["settings"].get("referral_reward",2)
-        sendm(uid, f"✏️ <b>تغییر پاداش دعوت</b>\n━━━━━━━━━━━━━━━━━━\n\n🎁 پاداش فعلی: {cur} سکه\n\n📝 پاداش جدید را وارد کن (به سکه):", rkb([["🔙 بازگشت"]])); return
-    if data.startswith("sup_h_"):
-        if not is_owner(uid): return
-        tid = data.split("_",2)[2]; ans_cb(cid)
-        t = MDB.read().get("support_tickets",{}).get(tid)
-        if not t or t.get("status")!="open": ans_cb(cid, "بسته شده", True); return
-        set_ost("sup_manual", {"ticket_id": tid})
-        sendm(uid, f"✍️ <b>پاسخ تیکت #{tid}</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 جوابت را بنویس:", rkb([["🔙 بازگشت"]])); return
-    if data.startswith("sup_a_"):
-        if not is_owner(uid): return
-        tid = data.split("_",2)[2]; ans_cb(cid)
-        t = MDB.read().get("support_tickets",{}).get(tid)
-        if not t or t.get("status")!="open": ans_cb(cid, "بسته شده", True); return
-        try: ans = ai_support(t["question"])
-        except Exception: log.exception("ai sup"); ans = None
-        if ans is None:
-            sendm(int(t["user_id"]), "برای این پرسش، پشتیبانی انسانی پاسخ می‌دهد.", mk())
-            sendm(uid, f"⚠️ پاسخ خودکار برای #{tid} ارسال نشد.", OKB)
-        else: deliver_sup(t, ans); sendm(uid, f"پاسخ AI برای #{tid} ارسال شد.", OKB)
-        return
-    ans_cb(cid)
-
-def handle_owner_pending(uid, txt, st):
-    step = st.get("step")
-    if txt == "🔙 بازگشت":
-        clr_st(uid); sendm(uid, "به منوی اصلی برگشتی.", mk(True)); return True
-    if step == "bc_master":
-        clr_st(uid); bc_master(txt); return True
-    if step == "bc_child":
-        clr_st(uid); bc_child(txt); return True
-    if step == "set_cost":
-        try:
-            v = max(0, min(1000000, int(txt.strip())))
-        except ValueError:
-            sendm(uid, "فقط عدد صحیح.", rkb([["🔙 بازگشت"]])); return True
-        MDB.update(lambda d: d["settings"].__setitem__("create_cost", v))
-        clr_st(uid)
-        sendm(uid, f"✅ <b>هزینه ساخت</b> به {v} سکه تغییر کرد.\n(در همه جا اعمال می‌شود.)", OKB); return True
-    if step == "set_rew":
-        try:
-            v = max(0, min(1000000, int(txt.strip())))
-        except ValueError:
-            sendm(uid, "فقط عدد صحیح.", rkb([["🔙 بازگشت"]])); return True
-        MDB.update(lambda d: d["settings"].__setitem__("referral_reward", v))
-        clr_st(uid)
-        sendm(uid, f"✅ <b>پاداش دعوت</b> به {v} سکه تغییر کرد.\n(در همه جا اعمال می‌شود.)", OKB); return True
-    if step in {"block_u","unblock_u"}:
-        try: t = str(int(txt.strip()))
-        except ValueError: sendm(uid, "آیدی باید عددی باشد.", rkb([["🔙 بازگشت"]])); return True
-        bl = step == "block_u"
-        MDB.update(lambda d: get_u(d, int(t)).__setitem__("blocked", bl))
-        clr_st(uid)
-        if bl: sendm(uid, f"🚫 <b>کاربر مسدود شد</b>\n━━━━━━━━━━━━━━━━━━\n👤 {t}\n✅ وضعیت: مسدود", OKB)
-        else: sendm(uid, f"✅ <b>کاربر رفع مسدود شد</b>\n━━━━━━━━━━━━━━━━━━\n👤 {t}\n✅ وضعیت: عادی", OKB)
-        return True
-    if step == "block_b_id":
-        bid = txt.strip()
-        if not bid.isdigit():
-            sendm(uid, "❌ شناسه باید عددی باشد.", rkb([["🔙 بازگشت"]])); return True
-        set_ost("block_b_reason", {"bot_id": bid})
-        sendm(uid, f"✅ شناسه <code>{bid}</code> ثبت شد.\n\n📝 حالا <b>دلیل مسدودسازی</b> را بفرست:", rkb([["🔙 بازگشت"]])); return True
-    if step == "block_b_reason":
-        bid = st.get("bot_id",""); rsn = txt.strip()[:300]
-        if not rsn: sendm(uid, "دلیل نمی‌تواند خالی باشد.", rkb([["🔙 بازگشت"]])); return True
-        def m(db):
-            meta = db.get("bots",{}).get(bid)
-            if not meta: return None
-            meta.update({"status":"blocked","blocked_reason":rsn,"blocked_at":iso()})
-            return int(meta["owner_id"])
-        ow = MDB.update(m); clr_st(uid)
-        if ow:
-            sendm(ow, f"🚫 <b>ربات شما متوقف شد</b>\n\nدلیل: {rsn}", mk(ow==OWNER))
-            sendm(uid, f"✅ <b>ربات مسدود شد</b>\n━━━━━━━━━━━━━━━━━━\n🤖 {bid}\n📝 دلیل: {rsn}", OKB)
-        else: sendm(uid, f"❌ ربات <code>{bid}</code> یافت نشد.", OKB)
-        return True
-    if step == "unblock_b":
-        bid = txt.strip()
-        def m(db):
-            meta = db.get("bots",{}).get(bid)
-            if not meta or meta.get("status")!="blocked": return False
-            meta.update({"status":"active","blocked_reason":"","expires_at":iso(utc()+timedelta(days=30))})
+def remove_coins(user_id, amount):
+    with DB_LOCK:
+        u = get_user(user_id)
+        if u["coins"] >= amount:
+            u["coins"] -= amount
+            db["stats"]["total_coins_spent"] = db["stats"].get("total_coins_spent", 0) + amount
+            save_db_async()
             return True
-        ok = MDB.update(m); clr_st(uid)
-        sendm(uid, f"✅ <b>ربات رفع مسدود شد</b>\n━━━━━━━━━━━━━━━━━━\n🤖 {bid}\n✅ وضعیت: فعال\n⏰ ۳۰ روز اعتبار" if ok else "❌ ربات مسدودشده یافت نشد.", OKB)
-        return True
-    if step == "gift_cap":
-        try:
-            cap = int(txt.strip())
-            if not (1 <= cap <= 1000000): raise ValueError
-        except ValueError:
-            sendm(uid, "ظرفیت باید عدد مثبت باشد.", rkb([["🔙 بازگشت"]])); return True
-        set_ost("gift_coins", {"cap": cap})
-        sendm(uid, f"✅ ظرفیت: {cap} نفر\n\n📝 مرحله ۲ از ۲: <b>تعداد سکه هر نفر</b> را وارد کن:\n\n💡 مثال: 100", rkb([["🔙 بازگشت"]])); return True
-    if step == "gift_coins":
-        cap = int(st.get("cap",0))
-        try:
-            coins = int(txt.strip())
-            if not (1 <= coins <= 1000000): raise ValueError
-        except ValueError:
-            sendm(uid, "تعداد سکه نامعتبر.", rkb([["🔙 بازگشت"]])); return True
-        code = f"HYP{int(time.time())}"
-        MDB.update(lambda d: d["gift_codes"].__setitem__(code, {"coins": coins, "capacity": cap, "used": 0, "used_by": [], "active": True, "created_at": iso()}))
-        clr_st(uid)
-        kb = {"inline_keyboard": [[{"text": "📋 کپی کد", "copy_text": {"text": code}}]]}
-        sendm(uid, f"✅ <b>کد هدیه ساخته شد!</b>\n━━━━━━━━━━━━━━━━━━\n\n🎁 کد: <code>{code}</code>\n🪙 سکه هر نفر: {coins:,}\n👥 ظرفیت: {cap:,} نفر\n\n━━━━━━━━━━━━━━━━━━\n👇 روی دکمه زیر بزن تا کپی کنی:", kb); return True
-    if step == "sup_manual":
-        t = MDB.read().get("support_tickets",{}).get(st.get("ticket_id"))
-        clr_st(uid)
-        if not t or t.get("status")!="open": sendm(uid, "تیکت باز نیست.", OKB); return True
-        deliver_sup(t, txt); sendm(uid, "✅ پاسخ ارسال شد.", OKB); return True
-    if step == "owner_chat":
-        if DRE.search(txt): sendm(uid, "نمی‌توانم در این موضوع کمک کنم.", rkb([["🔙 بازگشت"]])); return True
-        try: ans = ai_master(txt, True)
-        except Exception: log.exception("ai master"); ans = "ارتباط با AI برقرار نشد."
-        sendm(uid, ans[:3500], rkb([["🔙 بازگشت"]])); return True
     return False
 
-def process_master_msg(msg):
-    if not is_priv(msg): return
-    fu = msg.get("from") or {}; uid = int(fu.get("id",0))
-    if uid <= 0: return
-    txt = str(msg.get("text","")).strip()
-    un = str(fu.get("username","")); fn = str(fu.get("first_name",""))
-    d = MDB.read(); u = d.get("users",{}).get(str(uid),{})
-    if u.get("blocked") and not is_owner(uid):
-        sendm(uid, "دسترسی شما مسدود شده است."); return
-    if is_owner(uid) and owner_action(uid, txt): return
-    if msg.get("successful_payment"):
-        process_pay(msg, uid); return
-    if not txt: return
-    if txt == "/stop":
-        MDB.update(lambda db: db.get("users",{}).get(str(uid),{}).update({"opted_in": False}))
-        sendm(uid, "دریافت پیام متوقف شد."); return
-    if txt.startswith("/start"):
-        args = txt.split(maxsplit=1); arg = args[1].strip() if len(args)>1 else ""
-        def m(db):
-            get_u(db, uid, un, fn); db["users"][str(uid)]["opted_in"] = True
-            reg_ref(db, uid, arg)
-            st = db.get("states",{}).get(str(uid),{})
-            if st.get("step") not in {"await_bot_token","await_bot_idea"}: db["states"].pop(str(uid), None)
-        MDB.update(m)
-        joined, err = check_mem(uid)
-        if not joined:
-            sendm(uid, join_msg() + ("\n\nخطای موقت در بررسی عضویت." if err else ""), join_kb()); return
-        credit_ref(uid)
-        st = MDB.read().get("states",{}).get(str(uid),{})
-        if st.get("step") == "await_bot_token": sendm(uid, CREATE_INS, {"inline_keyboard": [[{"text": "🤖 رفتن به BotFather", "url": "https://ble.ir/botfather"}], [{"text": "❌ انصراف", "callback_data": "cancel_create"}]]})
-        elif st.get("step") == "await_bot_idea": sendm(uid, "توکن تأیید شد. ایده‌ات رو بگو یا «❌ انصراف».", {"inline_keyboard": [[{"text": "❌ انصراف", "callback_data": "cancel_create"}]]})
-        else: send_main(uid, WELCOME)
-        return
-    if str(uid) not in d.get("users",{}): sendm(uid, "برای شروع، /start را بفرست."); return
-    joined, err = check_mem(uid)
-    if not joined: sendm(uid, join_msg(), join_kb()); return
-    credit_ref(uid)
-    if txt == "✅ عضو شدم": send_main(uid, "✅ <b>عضویتت تأیید شد.</b>\n\n" + WELCOME); return
-    if txt == "❌ انصراف": refund_create(uid); return
-    if txt in {"🔙 بازگشت","/cancel"}: clr_st(uid); send_main(uid); return
-    st = MDB.read().get("states",{}).get(str(uid),{})
-    if is_owner(uid) and handle_owner_pending(uid, txt, st): return
-    step = st.get("step")
-    if step == "await_bot_token": handle_token(uid, txt); return
-    if step == "await_bot_idea": handle_idea(uid, txt, fu); return
-    if step == "gift_code": clr_st(uid); redeem_gift(uid, txt); return
-    if step == "support_q": clr_st(uid); create_ticket(uid, txt); return
-    if txt == "🤖 ساخت ربات": start_create(uid); return
-    if txt == "📋 ربات‌های من": show_my_bots(uid); return
-    if txt == "👥 دعوت دوستان":
-        link = f"https://ble.ir/{master_username().lstrip('@')}?start=ref_{uid}" if master_username() else "username ربات در دسترس نیست."
-        rw = int(MDB.read()["settings"].get("referral_reward",2))
-        sendm(uid, f"👥 <b>دعوت دوستان</b>\n━━━━━━━━━━━━━━━━━━\n\n🎁 با دعوت هر دوستت، {rw} سکه هدیه بگیر!\n\n💰 <b>سکه‌ها فقط از این راه به دست می‌آن!</b>\n\n━━━━━━━━━━━━━━━━━━\n⚠️ <b>شرایط دعوت موفق:</b>\n• دوستت باید عضو هر سه کانال اجباری بشه\n• هر نفر فقط یک بار می‌تونه دعوت بشه\n• نمی‌تونی خودت رو دعوت کنی\n• اگه دوستت از کانال خارج بشه، سکه پس گرفته می‌شه\n• حتی اگه سکه‌ات صفر باشه، حساب تو منفی می‌شه\n\n━━━━━━━━━━━━━━━━━━\n🔗 <b>لینک دعوت اختصاصی تو:</b>\n{link}\n\n━━━━━━━━━━━━━━━━━━\n💡 این لینک رو برای دوستات بفرست تا سکه بگیری!", mk(uid==OWNER)); return
-    if txt == "💰 موجودی":
-        b = int(MDB.read()["users"].get(str(uid),{}).get("coins",0))
-        sendm(uid, f"💰 <b>موجودی شما:</b> {b:,} سکه", mk(uid==OWNER)); return
-    if txt == "🎁 کد هدیه":
-        MDB.update(lambda db: db["states"].__setitem__(str(uid), {"step":"gift_code","created_at":iso()}))
-        sendm(uid, "🎁 کد هدیه را وارد کن:", rkb([["🔙 بازگشت"]])); return
-    if txt == "❓ راهنمایی": sendm(uid, HELP, mk(uid==OWNER)); return
-    if txt == "💬 پشتیبانی":
-        MDB.update(lambda db: db["states"].__setitem__(str(uid), {"step":"support_q","created_at":iso()}))
-        sendm(uid, "💬 <b>پشتیبانی هایپرسین</b>\n━━━━━━━━━━━━━━━━━━\n\n📝 <b>پیام یا سوال خود را بنویسید:</b>\nپشتیبانی ما در اسرع وقت پاسخ می‌دهد. 🙏\n\n⚠️ <i>لطفاً پیام خود را کامل و واضح بنویسید.</i>", rkb([["🔙 بازگشت"]])); return
-    if txt == "🗑 حذف ربات": delete_user_bot(uid); return
-    if txt == "تمدید ربات": sendm(uid, "تمدید در ربات ساخته‌شده انجام می‌شود.", mk(uid==OWNER)); return
-    if txt == "📢 پیام همگانی (ربات خودم)" and is_owner(uid):
-        set_ost("bc_master"); sendm(uid, "متن پیام:", rkb([["🔙 بازگشت"]])); return
-    if txt == "📢 پیام همگانی (ربات‌های مردم)" and is_owner(uid):
-        set_ost("bc_child"); sendm(uid, "متن پیام:", rkb([["🔙 بازگشت"]])); return
-    send_main(uid, "از منوی زیر استفاده کن:")
+def get_coins(user_id):
+    return get_user(user_id)["coins"]
 
-def process_master_cb(cq):
-    uid = int((cq.get("from") or {}).get("id",0))
-    if uid <= 0: return
-    data = str(cq.get("data","")); cid = cq.get("id","")
-    if data.startswith("sup_") or data in {"back_owner","back_main","check_join","cancel_create"} or data.startswith("ost_"):
-        owner_cb(uid, data, cid); return
-    if data == "check_join":
-        joined, _ = check_mem(uid, force=True)
-        if joined: ans_cb(cid, "✅ عضویت تأیید شد!"); credit_ref(uid); send_main(uid, WELCOME)
-        else: ans_cb(cid, "هنوز عضو نشدی!", True)
-        return
-    if data == "back_main": ans_cb(cid); send_main(uid); return
-    ans_cb(cid)
+def is_banned(user_id):
+    return str(user_id) in db.get("banned", [])
 
-def child_send(meta, cid, txt, kb=None):
-    return Client(dec(meta["token_enc"])).send(cid, txt, kb)
+def is_admin(user_id):
+    return str(user_id) == str(OWNER_ID) or str(user_id) in db.get("admins", [])
 
-def child_reg(bid, uid, uobj):
-    s = cstore(bid); new = False
-    def m(db):
-        nonlocal new; k = str(uid); new = k not in db["users"]
-        u = db["users"].setdefault(k, {"opted_in":True,"first_seen":iso(),"username":"","first_name":""})
-        u["username"] = uobj.get("username", u.get("username",""))
-        u["first_name"] = uobj.get("first_name", u.get("first_name",""))
-        return copy.deepcopy(u)
-    return s.update(m), new
+def is_vip(user_id):
+    uid = str(user_id)
+    if uid not in db.get("vip_users", {}):
+        return False
+    expiry = db["vip_users"][uid].get("expiry")
+    if not expiry or datetime.now().timestamp() > expiry:
+        with DB_LOCK:
+            db["vip_users"].pop(uid, None)
+        save_db_async()
+        return False
+    return True
 
-def child_kb(cfg):
-    bs = [str(x) for x in cfg.get("buttons", []) if str(x).strip()][:12]
-    rows = [bs[i:i+2] for i in range(0, len(bs), 2)]
-    rows.append(["/start","/stop"])
-    return rkb(rows)
+def convert_number(text):
+    for p, e in zip("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"):
+        text = text.replace(p, e)
+    return text
 
-def child_renew_txt(meta, vis):
-    bun = str(meta.get("username","")).lstrip("@"); oid = int(meta.get("owner_id",0))
-    link = f"https://ble.ir/{bun}?start=renew_{oid}" if bun else "username ربات در دسترس نیست."
-    return f"⏰ اعتبار این ربات به پایان رسیده است.\nبرای تمدید، {max(0,10-vis)} کاربر جدید دیگر باید /start کنند.\nلینک: {link}\n\nپس از ۱۰ کاربر جدید، ۳۰ روز تمدید می‌شود."
+def get_shamsi_date():
+    now = datetime.now()
+    return f"{now.year}/{now.month:02d}/{now.day:02d}"
 
-def process_child_msg(bid, msg):
-    if not is_priv(msg): return
-    meta = get_bm(bid)
-    if not meta or meta.get("status") in {"deleted","blocked"}: return
-    uid = int((msg.get("from") or {}).get("id",0))
-    if uid <= 0: return
-    txt = str(msg.get("text","")).strip()
-    if not txt: return
-    uobj = msg.get("from") or {}
-    u, new = child_reg(bid, uid, uobj)
-    tok = dec(meta["token_enc"]); cl = Client(tok)
-    if txt == "/stop":
-        cstore(bid).update(lambda db: db["users"].get(str(uid),{}).update({"opted_in": False}))
-        cl.send(uid, "دریافت پیام متوقف شد."); return
-    if txt.startswith("/start"):
-        cstore(bid).update(lambda db: db["users"].get(str(uid),{}).update({"opted_in": True}))
-        fm = get_bm(bid) or meta; exp = pdt(fm.get("expires_at"))
-        if exp <= utc() or fm.get("status") == "expired":
-            vis = cstore(bid).read().get("renewal_visitors",[])
-            sp = txt.split(maxsplit=1); arg = sp[1].strip() if len(sp)>1 else ""
-            exp_arg = f"renew_{int(fm.get('owner_id',0))}"
-            if new and uid != int(fm.get("owner_id",0)) and arg == exp_arg:
-                def av(db):
-                    if str(uid) not in db["renewal_visitors"]: db["renewal_visitors"].append(str(uid))
-                cstore(bid).update(av); vis = cstore(bid).read().get("renewal_visitors",[])
-            if len(vis) >= 10:
-                cstore(bid).update(lambda db: db.__setitem__("renewal_visitors",[]))
-                def ac(b, _db):
-                    b["status"]="active"; b["expires_at"]=iso(utc()+timedelta(days=30)); b["renewal_alert_sent"]=False
-                upd_bm(bid, ac)
-                cl.send(uid, "🎉 ربات ۳۰ روز تمدید شد!", child_kb(fm.get("config",{})))
-                sendm(int(fm["owner_id"]), f"✅ ربات @{fm.get('username') or bid} تمدید شد.", mk(int(fm["owner_id"])==OWNER))
+def get_setting(key, default=0):
+    return db.get("settings", {}).get(key, default)
+
+# ============================ API Client ============================
+session = requests.Session()
+session.headers.update({"Connection": "keep-alive", "Accept-Encoding": "gzip, deflate"})
+
+def api_call(method, data=None, timeout=10):
+    data = data or {}
+    chat_id = data.get("chat_id")
+    limiter = get_chat_limiter(str(chat_id)) if chat_id else None
+    for attempt in range(3):
+        if limiter:
+            wait = limiter.wait_time()
+            if wait > 0: time.sleep(wait)
+            if not limiter.consume(): time.sleep(0.5); continue
+        wait = GLOBAL_LIMITER.wait_time()
+        if wait > 0: time.sleep(wait)
+        GLOBAL_LIMITER.consume()
+        try:
+            r = session.post(f"{BASE_URL}/{method}", data=data, timeout=timeout)
+            resp = r.json()
+            if resp.get("ok"): return resp
+            if resp.get("error_code") == 429:
+                retry_after = resp.get("parameters", {}).get("retry_after", 2)
+                time.sleep(min(retry_after, 10)); continue
+            return resp
+        except requests.RequestException:
+            if attempt < 2: time.sleep(2 ** attempt); continue
+            return {"ok": False, "description": "network error"}
+    return {"ok": False, "description": "rate limit exhausted"}
+
+def send_message(chat_id, text, reply_markup=None):
+    data = {"chat_id": chat_id, "text": text}
+    if reply_markup: data["reply_markup"] = json.dumps(reply_markup)
+    data["disable_web_page_preview"] = True
+    return api_call("sendMessage", data)
+
+def send_reply(chat_id, reply_to_id, text, reply_markup=None):
+    data = {"chat_id": chat_id, "text": text, "reply_to_message_id": reply_to_id}
+    if reply_markup: data["reply_markup"] = json.dumps(reply_markup)
+    return api_call("sendMessage", data)
+
+def edit_message_text(chat_id, message_id, text, reply_markup=None):
+    data = {"chat_id": chat_id, "message_id": message_id, "text": text}
+    if reply_markup: data["reply_markup"] = json.dumps(reply_markup)
+    return api_call("editMessageText", data)
+
+def delete_message(chat_id, message_id):
+    return api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+
+def forward_message(chat_id, from_chat_id, message_id):
+    return api_call("forwardMessage", {"chat_id": chat_id, "from_chat_id": from_chat_id, "message_id": message_id})
+
+def answer_callback(callback_id, text=None, show_alert=False):
+    data = {"callback_query_id": callback_id, "show_alert": show_alert}
+    if text: data["text"] = text
+    return api_call("answerCallbackQuery", data)
+
+def get_chat_member(chat_id, user_id):
+    return api_call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+
+def get_chat(chat_id):
+    return api_call("getChat", {"chat_id": chat_id})
+
+# ============================ عضویت اجباری ============================
+def check_membership(chat_id, user_id):
+    r = get_chat_member(chat_id, user_id)
+    if not r.get("ok"):
+        return False
+    status = r["result"]["status"]
+    if status in ("member", "administrator", "creator"): return True
+    if status == "restricted": return r["result"].get("is_member", False)
+    return False
+
+def check_all_joins(user_id):
+    return check_membership(CHANNEL_ID, user_id) and check_membership(CHANNEL_2_ID, user_id)
+
+def must_join(user_id):
+    kb = {"inline_keyboard": [
+        [{"text": "📢 عضویت در کانال اصلی", "url": CHANNEL_LINK}],
+        [{"text": "📢 عضویت در کانال دوم", "url": CHANNEL_2_LINK}],
+        [{"text": "✅ عضو شدم", "callback_data": "check_join"}],
+    ]}
+    send_message(user_id, "🔒 **برای استفاده از ربات باید عضو بشی!**\n\n⚠️ **حتماً تو هر دو کانال عضو شو!**\n\n1️⃣ کانال اصلی\n2️⃣ کانال دوم\n\n✅ بعد دکمه «عضو شدم» رو بزن.", kb)
+
+# ============================ کیبوردها ============================
+def main_keyboard(user_id=None):
+    rows = [
+        [{"text": "🪙 کسب سکه"}],
+        [{"text": "👁️ ثبت سفارش سین"}, {"text": "👥 ثبت سفارش عضو"}],
+        [{"text": "💰 سکه‌های من"}, {"text": "🎁 زدن کد هدیه"}],
+        [{"text": "👥 دعوت دوستان"}, {"text": "👤 حساب کاربری"}],
+        [{"text": "🎁 هدیه روزانه"}, {"text": "🎡 گردونه شانس"}],
+        [{"text": "💬 پشتیبانی"}],
+        [{"text": "📖 راهنما"}],
+    ]
+    if user_id and str(user_id) == str(OWNER_ID):
+        rows.append([{"text": "👑 پنل مالک"}])
+    return {"keyboard": rows, "resize_keyboard": True}
+
+def owner_keyboard():
+    return {"keyboard": [
+        [{"text": "⚙️ تنظیم سکه"}, {"text": "⚙️ تنظیم محدودیت‌ها"}],
+        [{"text": "🚫 مسدود کردن"}, {"text": "✅ رفع مسدودیت"}],
+        [{"text": "👑 افزودن ادمین"}, {"text": "🗑️ حذف ادمین"}],
+        [{"text": "📨 پیام به کاربر"}, {"text": "💻 اجرای کد"}],
+        [{"text": "💻 اجرای قابلیت"}, {"text": "👤 مشخصات کاربر"}],
+        [{"text": "🎁 سکه پاکت"}, {"text": "🛡️ ضدتقلب"}],
+        [{"text": "📊 آمار پیشرفته"}, {"text": "📊 آمار کل"}],
+        [{"text": "🎁 ساخت کد هدیه"}, {"text": "🎁 تغییر سکه دعوت"}],
+        [{"text": "✏️ تغییر بنر دعوت"}, {"text": "💰 افزودن سکه به همه"}],
+        [{"text": "📢 ارسال به کانال"}, {"text": "📊 نظرسنجی"}],
+        [{"text": "⏰ پست زمان‌بندی"}, {"text": "📢 پیام همگانی"}],
+        [{"text": "🚀 هدایت همگانی"}, {"text": "📢 پیام به گروه‌ها"}],
+        [{"text": "🏆 رتبه‌بندی"}, {"text": "⭐ ویژه VIP"}],
+        [{"text": "💸 انتقال سکه"}, {"text": "🔙 بازگشت"}],
+    ], "resize_keyboard": True}
+
+def settings_keyboard():
+    return {"keyboard": [
+        [{"text": "👁️ سکه دیدم"}, {"text": "📝 سکه سفارش سین"}],
+        [{"text": "👥 سکه سفارش عضو"}, {"text": "🪙 سکه عضو معمولی"}],
+        [{"text": "🛡️ سکه عضو تضمینی"}, {"text": "💸 کارمزد انتقال"}],
+        [{"text": "🎁 هدیه شروع"}, {"text": "📅 هدیه روزانه"}],
+        [{"text": "👥 سکه دعوت"}, {"text": "🎡 زمان گردونه"}],
+        [{"text": "⏰ مدت تضمینی"}, {"text": "💸 جریمه تضمینی"}],
+        [{"text": "↩️ برگشت تضمینی"}, {"text": "⏳ کول‌داون تضمینی"}],
+        [{"text": "👥 هزینه عضو تضمینی"}, {"text": "⚠️ جریمه عضو معمولی"}],
+        [{"text": "⏰ مدت عضو معمولی"}, {"text": "🪙 سکه جریمه معمولی"}],
+        [{"text": "💎 سکه VIP"}, {"text": "💎 سکه VIP عضو تضمینی"}],
+        [{"text": "💎 سکه VIP عضو معمولی"}, {"text": "🎁 هدیه روزانه VIP"}],
+        [{"text": "👥 سکه دعوت VIP"}, {"text": "🔙 بازگشت"}],
+    ], "resize_keyboard": True}
+
+def limits_keyboard():
+    return {"keyboard": [
+        [{"text": "📝 حداقل سین"}, {"text": "👥 حداقل عضو"}],
+        [{"text": "🔙 بازگشت"}],
+    ], "resize_keyboard": True}
+
+def cancel_keyboard():
+    return {"keyboard": [[{"text": "🔙 بازگشت"}]], "resize_keyboard": True}
+
+# ============================ Worker Threads ============================
+executor = ThreadPoolExecutor(max_workers=100, thread_name_prefix="worker")
+
+def check_guaranteed_members():
+    """بررسی ترک کانال/گروه قبل از اتمام مدت تضمینی - v16 (دست‌نخورده از v13)"""
+    while True:
+        try:
+            time.sleep(3)
+            now = datetime.now()
+            penalty = get_setting("guaranteed_penalty", GUARANTEED_PENALTY)
+            refund = get_setting("guaranteed_refund", GUARANTEED_REFUND)
+            hours_setting = get_setting("guaranteed_hours", GUARANTEED_HOURS)
+            with DB_LOCK:
+                users_snapshot = [(uid, dict(u)) for uid, u in db.get("users", {}).items()]
+            for uid, user in users_snapshot:
+                gm_dict = user.get("guaranteed_members", {})
+                if not gm_dict:
+                    continue
+                for mid, gm in list(gm_dict.items()):
+                    order = db.get("member_orders", {}).get(mid)
+                    if not order:
+                        with DB_LOCK:
+                            if uid in db["users"] and mid in db["users"][uid].get("guaranteed_members", {}):
+                                db["users"][uid]["guaranteed_members"].pop(mid, None)
+                        continue
+                    if order.get("order_type") != "guaranteed":
+                        continue
+                    if order.get("status") == "removed":
+                        with DB_LOCK:
+                            if uid in db["users"] and mid in db["users"][uid].get("guaranteed_members", {}):
+                                db["users"][uid]["guaranteed_members"].pop(mid, None)
+                        continue
+                    try:
+                        deadline = datetime.fromisoformat(gm["deadline"])
+                    except Exception:
+                        continue
+                    if now >= deadline:
+                        with DB_LOCK:
+                            if uid in db["users"] and mid in db["users"][uid].get("guaranteed_members", {}):
+                                db["users"][uid]["guaranteed_members"].pop(mid, None)
+                        continue
+                    tcid = order["chat_id"]
+                    r = None
+                    for attempt in range(5):
+                        r = get_chat_member(tcid, int(uid))
+                        if r.get("ok"):
+                            break
+                        if r.get("error_code") == 404:
+                            break
+                        time.sleep(1)
+                    if r is None:
+                        continue
+                    if not r.get("ok"):
+                        if r.get("error_code") == 404:
+                            is_member = False
+                        else:
+                            continue
+                    else:
+                        res = r["result"]
+                        status = res["status"]
+                        if status in ("member", "administrator", "creator"):
+                            is_member = True
+                        elif status == "restricted":
+                            is_member = res.get("is_member", False)
+                        elif status in ("left", "kicked"):
+                            is_member = False
+                        else:
+                            is_member = False
+                    if is_member:
+                        continue
+                    with DB_LOCK:
+                        u = db["users"].get(uid)
+                        if not u:
+                            continue
+                        if mid not in u.get("guaranteed_members", {}):
+                            continue
+                        actual = min(u.get("coins", 0), penalty)
+                        u["coins"] = u.get("coins", 0) - actual
+                        u["guaranteed_members"].pop(mid, None)
+                        owner = order.get("user_id")
+                        owner_u = db["users"].get(str(owner))
+                        if owner_u:
+                            owner_u["coins"] = owner_u.get("coins", 0) + refund
+                        db["stats"]["total_coins_spent"] = db["stats"].get("total_coins_spent", 0) + actual
+                    save_db_async()
+                    try:
+                        send_message(int(uid), f"⚠️ **شما کانال/گروه رو قبل از {hours_setting} ساعت ترک کردید!**\n\n📢 {order.get('link', '')}\n📋 نوع سفارش: تضمینی\n⏰ باید {hours_setting} ساعت عضو می‌ماندید!\n\n💰 **{actual} سکه از موجودی شما کم شد.**\n💳 موجودی: {get_coins(uid):,} سکه")
+                    except Exception:
+                        pass
+                    try:
+                        send_message(int(owner), f"🔔 **یه کاربر کانال/گروه رو قبل از {hours_setting} ساعت ترک کرد!**\n\n📢 {order.get('link', '')}\n📋 نوع سفارش: تضمینی\n\n💰 **{refund} سکه به موجودی شما برگشت داده شد.**\n💳 موجودی: {get_coins(owner):,} سکه")
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"⚠️ خطا guaranteed: {e}")
+
+def check_admin_orders():
+    """بررسی حذف ادمینی ربات - v16 (رفع باگ 404/403)"""
+    while True:
+        try:
+            time.sleep(3)
+            bot_id = int(TOKEN.split(":")[0])
+            for mid, order in list(db.get("member_orders", {}).items()):
+                if order.get("status") != "active":
+                    continue
+                tcid = order["chat_id"]
+                r = None
+                for _ in range(3):
+                    r = get_chat_member(tcid, bot_id)
+                    if r.get("ok"):
+                        break
+                    if r.get("error_code") in (404, 403):
+                        break
+                    time.sleep(0.5)
+                is_admin = False
+                if r and r.get("ok"):
+                    if r["result"]["status"] in ("administrator", "creator"):
+                        is_admin = True
+                if is_admin:
+                    continue
+                if r and r.get("ok"):
+                    time.sleep(2)
+                    r2 = get_chat_member(tcid, bot_id)
+                    if r2.get("ok") and r2["result"]["status"] in ("administrator", "creator"):
+                        continue
+                order["status"] = "removed"
+                owner = order["user_id"]
+                count = order["count"]
+                otype = order.get("order_type", "normal")
+                cost_per = get_setting("member_cost", MEMBER_COST) if otype == "normal" else get_setting("guaranteed_cost", 10)
+                refund = count * cost_per
+                add_coins(owner, refund)
+                with DB_LOCK:
+                    db.setdefault("admin_warnings", {})
+                    if owner not in db["admin_warnings"]:
+                        db["admin_warnings"][owner] = {"count": 0, "dates": []}
+                    db["admin_warnings"][owner]["count"] += 1
+                    db["admin_warnings"][owner]["dates"].append(str(datetime.now()))
+                    warn_count = db["admin_warnings"][owner]["count"]
+                    if mid in db.get("member_records", {}):
+                        db["member_records"][mid].clear()
+                    if str(tcid) in db.get("group_targets", {}):
+                        db["group_targets"].pop(str(tcid), None)
+                save_db_async()
+                # ===== پیام به مالک با دو دکمه شیشه‌ای =====
+                kb_owner = {"inline_keyboard": [
+                    [{"text": "💬 پیام به کاربر", "callback_data": f"msg_to_user_{owner}"}],
+                    [{"text": "🚫 مسدود کردن", "callback_data": f"ban_user_{owner}"}],
+                ]}
+                if warn_count >= 5:
+                    if owner not in db.get("banned", []):
+                        with DB_LOCK:
+                            db.setdefault("banned", []).append(owner)
+                            db["users"].setdefault(str(owner), default_user())["ban_reason"] = "۵ بار تخلف در ادمینی"
+                        save_db_async()
+                        try:
+                            send_message(int(owner), "🚫 **شما از ربات مسدود شدید!**\n\n⚠️ دلیل: شما ۵ بار ربات را از ادمینی کانال/گروه درآوردید.\n❌ این کار باعث اختلال در سفارشات می‌شود.\n\n📩 **درخواست رفع مسدودی**",
+                                         {"inline_keyboard": [[{"text": "📩 درخواست رفع مسدودی", "callback_data": "request_unban"}]]})
+                        except Exception:
+                            pass
+                        try:
+                            send_message(int(OWNER_ID), f"🚨 **کاربر بن شد!**\n\n👤 کاربر: `{owner}`\n⚠️ تعداد اخطار: {warn_count}\n🚫 دلیل: ۵ بار تخلف در ادمینی کانال/گروه.", kb_owner)
+                        except Exception:
+                            pass
+                    if order.get("message_id"):
+                        for _ in range(3):
+                            rr = delete_message(CHANNEL_ID, order["message_id"])
+                            if rr.get("ok"): break
+                            time.sleep(0.5)
+                    continue
+                try:
+                    send_message(int(OWNER_ID), f"⚠️ **گزارش تخلف** (اخطار {warn_count}/۴)\n\n👤 کاربر متخلف: `{owner}`\n📝 شماره سفارش: #{order.get('order_number', '?')}\n🔗 لینک: {order.get('link', '?')}\n💰 سکه برگشتی: {refund:,}\n📅 تاریخ: {get_shamsi_date()}\n\n⚠️ **توجه: با یک اخطار دیگر، کاربر بن خواهد شد!**", kb_owner)
+                except Exception:
+                    pass
+                try:
+                    send_message(int(owner), f"⚠️ **اخطار {warn_count} از ۴**\n\nکاربر عزیز، شما ربات را از ادمینی کانال/گروه درآوردید! ❌\n\n🗑️ سفارش شما باطل شد.\n💰 **{refund:,} سکه** به موجودی شما برگشت داده شد.\n\n🚨 **هشدار جدی:** با یک اخطار دیگر، حساب شما **مسدود** خواهد شد!\n🛡️ لطفاً ربات را در کانال/گروه ادمین نگه دارید.")
+                except Exception:
+                    pass
+                if order.get("message_id"):
+                    for _ in range(3):
+                        rr = delete_message(CHANNEL_ID, order["message_id"])
+                        if rr.get("ok"): break
+                        time.sleep(0.5)
+        except Exception as e:
+            print(f"⚠️ خطا چک ادمین: {e}")
+
+def check_vip_expiry():
+    while True:
+        try:
+            time.sleep(8)
+            now = datetime.now().timestamp()
+            for uid, vdata in list(db.get("vip_users", {}).items()):
+                expiry = vdata.get("expiry", 0)
+                if expiry <= now:
+                    with DB_LOCK:
+                        db["vip_users"].pop(uid, None)
+                    save_db_async()
+                    try:
+                        send_message(int(uid), f"⏰ **VIP شما تموم شد!**\n\nشما به کاربر عادی برگشتید. 🎉\n💡 سکه‌های شما به حالت عادی برگشت.\n🙏 ممنون از استفاده شما.")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+def check_scheduled_packets():
+    while True:
+        try:
+            time.sleep(3)
+            now = datetime.now()
+            for pid, pdata in list(db.get("pending_packet_time", {}).items()):
+                try:
+                    scheduled_time = datetime.fromisoformat(pdata["scheduled_time"])
+                    if now >= scheduled_time:
+                        coins = pdata["coins"]
+                        cap = pdata["capacity"]
+                        ptext = pdata["text"]
+                        target_channel = pdata["channel"]
+                        with DB_LOCK:
+                            db["coin_packets"][pid] = {"coins": coins, "capacity": cap, "text": ptext, "used_by": []}
+                            db["pending_packet_time"].pop(pid, None)
+                        kb = {"inline_keyboard": [[{"text": "🎁 باز کردن پاکت", "callback_data": f"packet_{pid}"}]]}
+                        send_message(target_channel, f"🎁 **سکه پاکت**\n\n{ptext}\n\n💰 هر نفر: {coins} سکه\n👥 ظرفیت: {cap}", kb)
+                        save_db_async()
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+def check_scheduled_posts():
+    while True:
+        try:
+            time.sleep(3)
+            now = datetime.now()
+            for pid, pdata in list(db.get("scheduled_posts", {}).items()):
+                try:
+                    scheduled_time = datetime.fromisoformat(pdata["scheduled_time"])
+                    if now >= scheduled_time:
+                        text = pdata["text"]
+                        target_channel = pdata["channel"]
+                        send_message(target_channel, text)
+                        with DB_LOCK:
+                            db["scheduled_posts"].pop(pid, None)
+                        save_db_async()
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+def broadcast_worker(owner_id, text):
+    sent = failed = 0
+    all_users = list(db["users"].keys())
+    total = len(all_users)
+    for i, uid in enumerate(all_users, 1):
+        try:
+            r = send_message(int(uid), text)
+            if r.get("ok"): sent += 1
+            else: failed += 1
+        except Exception:
+            failed += 1
+        if i % 100 == 0:
+            try: send_message(owner_id, f"📊 پیشرفت: {i}/{total}")
+            except Exception: pass
+    send_message(owner_id, f"📢 **ارسال کامل شد!**\n\n✅ موفق: {sent}\n❌ ناموفق: {failed}\n📊 کل: {total}", owner_keyboard())
+
+def broadcast_to_groups_worker(owner_id, text):
+    sent = failed = 0
+    groups = list(db.get("group_targets", {}).keys())
+    total = len(groups)
+    for gid in groups:
+        try:
+            r = send_message(gid, text)
+            if r.get("ok"): sent += 1
+            else: failed += 1
+        except Exception:
+            failed += 1
+    send_message(owner_id, f"📢 **ارسال به گروه‌ها کامل شد!**\n\n✅ موفق: {sent}\n❌ ناموفق: {failed}\n📊 کل: {total}", owner_keyboard())
+
+def forward_to_all_worker(owner_id, from_chat_id, message_id):
+    sent = failed = 0
+    all_users = list(db["users"].keys())
+    total = len(all_users)
+    for i, uid in enumerate(all_users, 1):
+        try:
+            r = forward_message(int(uid), from_chat_id, message_id)
+            if r.get("ok"): sent += 1
+            else: failed += 1
+        except Exception:
+            failed += 1
+        if i % 100 == 0:
+            try: send_message(owner_id, f"📊 پیشرفت: {i}/{total}")
+            except Exception: pass
+    send_message(owner_id, f"🚀 **هدایت کامل شد!**\n\n✅ موفق: {sent}\n❌ ناموفق: {failed}\n📊 کل: {total}", owner_keyboard())
+
+# ============================ Pending Helpers ============================
+def set_pending(user_id, key, value):
+    with DB_LOCK:
+        db.setdefault(key, {})[user_id] = value
+    save_db_async()
+
+def clear_all_pending(user_id):
+    keys = [k for k in db if k.startswith("pending_")]
+    with DB_LOCK:
+        for k in keys:
+            db.get(k, {}).pop(user_id, None)
+    save_db_async()
+
+# ============================ Pending Processor ============================
+def process_pending(user_id, chat_id, text, message):
+    pur = db.get("pending_unban_request", {}).get(user_id, {})
+    if pur.get("step") == "waiting_reason":
+        reason = text.strip()[:500]
+        if not reason:
+            send_message(chat_id, "❌ دلیل نمی‌تواند خالی باشد!", cancel_keyboard())
+            return True
+        u = get_user(user_id)
+        with DB_LOCK:
+            u["unban_request_sent"] = True
+        save_db_async()
+        clear_all_pending(user_id)
+        kb = {"inline_keyboard": [
+            [{"text": "✅ رفع مسدودی", "callback_data": f"unban_approve_{user_id}"}],
+            [{"text": "❌ رد کردن", "callback_data": f"unban_reject_{user_id}"}],
+        ]}
+        send_message(int(OWNER_ID), f"📩 **درخواست رفع مسدودی**\n\n👤 کاربر: {u.get('first_name', '?')} (آیدی: `{user_id}`)\n📝 دلیل: {reason}", kb)
+        send_message(chat_id, "✅ **درخواست شما ارسال شد. منتظر پاسخ باشید.**")
+        return True
+
+    po = db.get("pending_orders", {}).get(user_id, {})
+    if po.get("step") == "waiting_forward":
+        if "forward_from_chat" in message and message["forward_from_chat"]["type"] == "channel":
+            set_pending(user_id, "pending_orders", {"step": "waiting_count", "message_id": message["message_id"]})
+            send_message(chat_id, f"🔢 **چند سین نیاز داری داداش؟**\n\n💰 هر سین = {get_setting('sin_cost', 1)} سکه\n💳 موجودی: {get_coins(user_id):,} سکه\n\n⚠️ حداقل: {get_setting('min_sin', 15)} سین\n\n📌 فقط یه عدد بفرست!", cancel_keyboard())
+        else:
+            send_message(chat_id, "❌ **این پیام از کانال نیست!**\n\n⚠️ حتماً باید از کانال فوروارد شود!", cancel_keyboard())
+        return True
+    if po.get("step") == "waiting_count":
+        try:
+            count = int(convert_number(text))
+            min_sin = get_setting("min_sin", MIN_SIN)
+            if count < min_sin:
+                send_message(chat_id, f"❌ **حداقل باید {min_sin} سین ثبت کنی!**", cancel_keyboard())
+                return True
+            coins = get_coins(user_id)
+            total_cost = count * get_setting("sin_cost", SIN_COST)
+            if coins < total_cost:
+                send_message(chat_id, f"❌ **سکه کافی نداری!**\n💰 موجودی: {coins:,} | 💰 نیاز: {total_cost:,}", cancel_keyboard())
+                clear_all_pending(user_id)
+                return True
+            remove_coins(user_id, total_cost)
+            fwd_result = forward_message(CHANNEL_ID, chat_id, po["message_id"])
+            if fwd_result.get("ok"):
+                fwd_msg_id = fwd_result["result"]["message_id"]
+                with DB_LOCK:
+                    db["order_counter"] = db.get("order_counter", 0) + 1
+                    onum = db["order_counter"]
+                    oid = str(int(time.time() * 1000))
+                    db["orders"][oid] = {"user_id": user_id, "count": count, "message_id": fwd_msg_id, "reply_message_id": None, "seen_count": 0, "status": "active", "order_number": onum}
+                    db["seen_records"][oid] = []
+                    db["stats"]["total_orders"] += 1
+                kb = {"inline_keyboard": [[{"text": "👁️ دیدم", "callback_data": f"seen_{oid}"}, {"text": "🤖 مشاهده ربات", "url": BOT_LINK}], [{"text": "🚨 گزارش", "callback_data": f"report_{oid}"}]]}
+                rr = send_reply(CHANNEL_ID, fwd_msg_id, f"📋 **سفارش سین**\n\n👤 سین درخواستی: {count}\n👁️ سین خورده: 0\n#{onum}", kb)
+                if rr.get("ok"):
+                    with DB_LOCK:
+                        db["orders"][oid]["reply_message_id"] = rr["result"]["message_id"]
+                clear_all_pending(user_id)
+                send_message(chat_id, f"✅ **سفارش با موفقیت ثبت شد!** 🎉\n\n🔢 تعداد سین: {count}\n💰 هزینه: {total_cost} سکه\n💳 موجودی جدید: {get_coins(user_id):,} سکه\n📝 شماره سفارش: #{onum}", main_keyboard(user_id))
+            else:
+                add_coins(user_id, total_cost)
+                clear_all_pending(user_id)
+                send_message(chat_id, "❌ **خطا در ثبت سفارش!**", main_keyboard(user_id))
+        except Exception:
+            send_message(chat_id, "❌ **عدد معتبر وارد کن!**", cancel_keyboard())
+        return True
+    if po.get("step") == "waiting_gift_code":
+        code = text.upper().strip()
+        if code in db["gift_codes"]:
+            g = db["gift_codes"][code]
+            u = get_user(user_id)
+            if code in u.get("used_gift_codes", []):
+                send_message(chat_id, "❌ **شما قبلاً این کد را استفاده کرده‌اید!**", main_keyboard(user_id))
+            elif len(g["used_by"]) >= g["capacity"]:
+                send_message(chat_id, "❌ **ظرفیت این کد هدیه تکمیل شده است!**", main_keyboard(user_id))
+            else:
+                add_coins(user_id, g["coins"])
+                with DB_LOCK:
+                    g["used_by"].append(user_id)
+                    u.setdefault("used_gift_codes", []).append(code)
+                save_db_async()
+                send_message(chat_id, f"🎉 **تبریک! {g['coins']:,} سکه!**\n💳 موجودی: {get_coins(user_id):,} سکه", main_keyboard(user_id))
+        else:
+            send_message(chat_id, "❌ **کد هدیه نامعتبر است!**", main_keyboard(user_id))
+        clear_all_pending(user_id)
+        return True
+
+    pm = db.get("pending_members", {}).get(user_id, {})
+    if pm.get("step") == "waiting_link":
+        link = text.strip()
+        if "ble.ir/" in link:
+            cu = "@" + link.split("ble.ir/")[-1].strip("/")
+        elif link.startswith("@"):
+            cu = link
+        else:
+            send_message(chat_id, "❌ **لینک نامعتبر است!**", cancel_keyboard())
+            return True
+        ci = get_chat(cu)
+        if not ci.get("ok"):
+            send_message(chat_id, "❌ **لینک نامعتبره!**", cancel_keyboard())
+            return True
+        chat_type = ci["result"].get("type", "")
+        if chat_type not in ("channel", "group", "supergroup"):
+            send_message(chat_id, "❌ **فقط کانال یا گروه قبول میشه!**", cancel_keyboard())
+            return True
+        channel_username = cu.lstrip("@")
+        channel_url = f"https://ble.ir/{channel_username}"
+        type_label = "کانال" if chat_type == "channel" else "گروه"
+        set_pending(user_id, "pending_members", {"step": "waiting_admin", "link": link, "chat_username": cu, "channel_url": channel_url, "chat_type": chat_type})
+        kb_admin = {"inline_keyboard": [
+            [{"text": "✅ ادمین کردم", "callback_data": "admin_done"}],
+            [{"text": "🔙 بازگشت", "callback_data": "back_to_main"}],
+        ]}
+        send_message(chat_id, f"🔗 **لطفاً منو توی اون {type_label} ادمین کن!**\n\n✅ بعد روی دکمه زیر بزن یا بنویس: **ادمین کردم**", kb_admin)
+        return True
+    if pm.get("step") == "waiting_admin":
+        if text.strip() == "ادمین کردم":
+            link = pm["link"]
+            cu = pm["chat_username"]
+            channel_url = pm["channel_url"]
+            ci = get_chat(cu)
+            if not ci.get("ok"):
+                send_message(chat_id, "❌ **لینک نامعتبره!**", cancel_keyboard())
+                return True
+            tcid = ci["result"]["id"]
+            chat_type = ci["result"].get("type", "channel")
+            if chat_type not in ("channel", "group", "supergroup"):
+                send_message(chat_id, "❌ **فقط کانال یا گروه!**", cancel_keyboard())
+                return True
+            ms = get_chat_member(tcid, int(TOKEN.split(":")[0]))
+            if ms.get("ok") and ms["result"]["status"] in ("administrator", "creator"):
+                set_pending(user_id, "pending_members", {"step": "waiting_type", "link": link, "chat_id": tcid, "chat_type": chat_type, "channel_url": channel_url})
+                type_label = "کانال" if chat_type == "channel" else "گروه"
+                send_message(chat_id, f"📥 **نوع عضویت را انتخاب کنید ({type_label}):**\n\n━━━━━━━━━━━━━━━━\n🥉 **۱. نوع معمولی**\n💰 هزینه هر عضو: {get_setting('member_cost', MEMBER_COST)} سکه\n👤 کاربر می‌تونه هر وقت ترک کنه\n⭐ بستگی به جذابیت کانال/گروهت داره\n━━━━━━━━━━━━━━━━\n🥇 **۲. نوع تضمینی**\n💰 هزینه هر عضو: {get_setting('guaranteed_cost', 10)} سکه\n🛡️ کاربر {get_setting('guaranteed_hours', 48)} ساعت بمونه\n❌ اگه زودتر ترک کنه\n→ کاربر جریمه میشه\n→ سکه به شما برگشت\n━━━━━━━━━━━━━━━━\n\n🔢 لطفاً عدد ۱ یا ۲ را وارد کنید:", cancel_keyboard())
+            else:
+                send_message(chat_id, "❌ **هنوز ادمین نشدم!**", cancel_keyboard())
+        else:
+            send_message(chat_id, "⚠️ **لطفاً دقیقاً بنویس: ادمین کردم**", cancel_keyboard())
+        return True
+    if pm.get("step") == "waiting_type":
+        choice = text.strip()
+        if choice in ("1", "2", "۱", "۲"):
+            order_type = "normal" if choice in ("1", "۱") else "guaranteed"
+            set_pending(user_id, "pending_members", {**pm, "order_type": order_type, "step": "waiting_count"})
+            cost_per = get_setting("member_cost", MEMBER_COST) if order_type == "normal" else get_setting("guaranteed_cost", 10)
+            tname = "معمولی" if order_type == "normal" else "تضمینی"
+            send_message(chat_id, f"📥 **ثبت سفارش عضو - {tname}**\n\n👥 تعداد عضو موردنیاز را وارد کن داداش\n💰 هزینه هر عضو: {cost_per} سکه\n📌 حداقل سفارش: {get_setting('min_member', MIN_MEMBER)} عضو\n\n⌨️ لطفاً فقط عدد بفرست!", cancel_keyboard())
+        else:
+            send_message(chat_id, "❌ **فقط عدد ۱ یا ۲ را وارد کنید!**", cancel_keyboard())
+        return True
+    if pm.get("step") == "waiting_count":
+        try:
+            count = int(convert_number(text))
+            min_member = get_setting("min_member", MIN_MEMBER)
+            if count < min_member:
+                send_message(chat_id, f"❌ **حداقل باید {min_member} عضو سفارش بدی داداش!**", cancel_keyboard())
+                return True
+            link = pm["link"]
+            tcid = pm["chat_id"]
+            channel_url = pm.get("channel_url", link)
+            otype = pm.get("order_type", "normal")
+            chat_type = pm.get("chat_type", "channel")
+            cost_per = get_setting("member_cost", MEMBER_COST) if otype == "normal" else get_setting("guaranteed_cost", 10)
+            total_cost = count * cost_per
+            coins = get_coins(user_id)
+            if coins < total_cost:
+                send_message(chat_id, f"❌ **سکه کافی نداری!**\n💰 موجودی: {coins:,} | 💰 نیاز: {total_cost:,}", cancel_keyboard())
+                clear_all_pending(user_id)
+                return True
+            remove_coins(user_id, total_cost)
+            with DB_LOCK:
+                db["member_counter"] = db.get("member_counter", 0) + 1
+                mnum = db["member_counter"]
+                mid = str(int(time.time() * 1000))
+                reward = get_setting("member_normal_reward", MEMBER_NORMAL_REWARD) if otype == "normal" else get_setting("member_guaranteed_reward", MEMBER_GUARANTEED_REWARD)
+                tname = "معمولی" if otype == "normal" else "تضمینی"
+                type_label = "کانال" if chat_type == "channel" else "گروه"
+                db["member_orders"][mid] = {"user_id": user_id, "count": count, "link": link, "channel_url": channel_url, "chat_id": tcid, "message_id": None, "seen_count": 0, "status": "active", "order_number": mnum, "order_type": otype, "reward": reward, "chat_type": chat_type}
+                db["member_records"][mid] = []
+                db["stats"]["total_members"] = db["stats"].get("total_members", 0) + 1
+            kb = {"inline_keyboard": [
+                [{"text": f"🪙 {reward} سکه میگیری!", "callback_data": f"info_{mid}"}],
+                [{"text": f"🔗 عضویت در {type_label}", "url": channel_url}, {"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}],
+                [{"text": "🚨 گزارش", "callback_data": f"mreport_{mid}"}, {"text": "🤖 ربات", "url": BOT_LINK}],
+            ]}
+            sent = send_message(CHANNEL_ID, f"📋 **سفارش عضو ({type_label}) - {tname}**\n\n🔗 لینک: {link}\n👥 تعداد درخواستی: {count}\n✅ تعداد عضو شده: 0\n#{mnum}\n\n🪙 **{reward} سکه میگیری!**", kb)
+            if sent.get("ok"):
+                with DB_LOCK:
+                    db["member_orders"][mid]["message_id"] = sent["result"]["message_id"]
+            clear_all_pending(user_id)
+            send_message(chat_id, f"🎉 **سفارش ثبت شد!**\n💰 موجودی جدید: {get_coins(user_id):,} سکه", main_keyboard(user_id))
+        except Exception:
+            send_message(chat_id, "❌ **عدد معتبر وارد کن!**", cancel_keyboard())
+        return True
+
+    ps = db.get("pending_support", {}).get(user_id, {})
+    if ps.get("step") == "waiting":
+        user_name = db["users"].get(user_id, {}).get("first_name", "کاربر")
+        with DB_LOCK:
+            db["ticket_counter"] = db.get("ticket_counter", 0) + 1
+            tid = db["ticket_counter"]
+            db.setdefault("support_tickets", {})[str(tid)] = {"user_id": user_id, "name": user_name, "text": text, "status": "open", "date": str(datetime.now())}
+        save_db_async()
+        kb = {"inline_keyboard": [[{"text": "❌ رد کردن", "callback_data": f"ticket_reject_{tid}"}], [{"text": "📝 جواب دادن", "callback_data": f"ticket_reply_{tid}"}], [{"text": "⏳ بعدی", "callback_data": f"ticket_next_{tid}"}]]}
+        send_message(int(OWNER_ID), f"💬 **تیکت پشتیبانی جدید** #{tid}\n\n👤 ارسال‌کننده: {user_name}\n🆔 آیدی عددی: {user_id}\n\n📝 متن پیام:\n{text}", kb)
+        send_message(chat_id, "✅ **پیام شما با موفقیت برای تیم پشتیبانی ارسال شد!**\n\n⏳ لطفاً منتظر بمانید تا در اسرع وقت به شما پاسخ داده شود. 🙏", main_keyboard(user_id))
+        clear_all_pending(user_id)
+        return True
+
+    psr = db.get("pending_support_reply", {}).get(user_id, {})
+    if psr.get("step") == "waiting_reply":
+        tid = psr["ticket_id"]
+        t = db.get("support_tickets", {}).get(tid)
+        if t:
+            try:
+                send_message(int(t["user_id"]), f"📩 **پاسخ پشتیبانی** (#{tid}):\n\n{text}")
+                with DB_LOCK:
+                    t["status"] = "replied"
+                    t["reply"] = text
+                save_db_async()
+                send_message(chat_id, f"✅ پاسخ به تیکت #{tid} ارسال شد!", owner_keyboard())
+            except Exception:
+                send_message(chat_id, "❌ خطا در ارسال!", owner_keyboard())
+        else:
+            send_message(chat_id, "❌ تیکت یافت نشد!", owner_keyboard())
+        clear_all_pending(user_id)
+        return True
+
+    pban = db.get("pending_ban", {}).get(user_id, {})
+    if pban.get("step") == "waiting_id":
+        target = text.strip()
+        if not target.isdigit():
+            send_message(chat_id, "❌ آیدی باید عددی باشد!", cancel_keyboard())
+            return True
+        set_pending(user_id, "pending_ban", {"step": "waiting_reason", "target": target})
+        send_message(chat_id, "📝 **دلیل مسدودیت را وارد کنید:**", cancel_keyboard())
+        return True
+    if pban.get("step") == "waiting_reason":
+        target = pban["target"]
+        reason = text.strip()[:200]
+        if not reason:
+            send_message(chat_id, "❌ دلیل نمی‌تواند خالی باشد!", cancel_keyboard())
+            return True
+        with DB_LOCK:
+            db.setdefault("banned", [])
+            if target not in db["banned"]:
+                db["banned"].append(target)
+            get_user(target)["ban_reason"] = reason
+        save_db_async()
+        clear_all_pending(user_id)
+        send_message(chat_id, f"🚫 کاربر `{target}` با دلیل «{reason}» مسدود شد!", owner_keyboard())
+        kb = {"inline_keyboard": [[{"text": "📩 درخواست رفع مسدودی", "callback_data": "request_unban"}]]}
+        try:
+            send_message(int(target), f"🚫 **شما مسدود شدید!**\n\n📝 دلیل: {reason}", kb)
+        except Exception:
+            pass
+        return True
+
+    punb = db.get("pending_unban", {}).get(user_id, {})
+    if punb.get("step") == "waiting_id":
+        target = text.strip()
+        with DB_LOCK:
+            if target in db.get("banned", []):
+                db["banned"].remove(target)
+            if target in db.get("users", {}):
+                db["users"][target]["ban_reason"] = ""
+                db["users"][target]["unban_request_sent"] = False
+        save_db_async()
+        clear_all_pending(user_id)
+        send_message(chat_id, f"✅ کاربر `{target}` رفع مسدود شد!", owner_keyboard())
+        return True
+
+    padm = db.get("pending_admin", {}).get(user_id, {})
+    if padm.get("step") == "waiting_id":
+        target = text.strip()
+        if not target.isdigit():
+            send_message(chat_id, "❌ آیدی عددی!", cancel_keyboard())
+            return True
+        with DB_LOCK:
+            db.setdefault("admins", [])
+            if target not in db["admins"]:
+                db["admins"].append(target)
+        save_db_async()
+        clear_all_pending(user_id)
+        send_message(chat_id, f"👑 کاربر `{target}` ادمین شد!", owner_keyboard())
+        return True
+
+    pradm = db.get("pending_remove_admin", {}).get(user_id, {})
+    if pradm.get("step") == "waiting_id":
+        target = text.strip()
+        with DB_LOCK:
+            if target in db.get("admins", []):
+                db["admins"].remove(target)
+        save_db_async()
+        clear_all_pending(user_id)
+        send_message(chat_id, f"🗑️ کاربر `{target}` از ادمینی حذف شد!", owner_keyboard())
+        return True
+
+    ppm = db.get("pending_pm", {}).get(user_id, {})
+    if ppm.get("step") == "waiting_id":
+        target = text.strip()
+        if not target.isdigit():
+            send_message(chat_id, "❌ آیدی عددی!", cancel_keyboard())
+            return True
+        set_pending(user_id, "pending_pm", {"step": "waiting_message", "target": target})
+        send_message(chat_id, "📝 متن پیام را بفرست:", cancel_keyboard())
+        return True
+    if ppm.get("step") == "waiting_message":
+        target = ppm["target"]
+        try:
+            r = send_message(int(target), f"📨 **پیام از طرف مدیریت:**\n\n{text}")
+            if r.get("ok"):
+                send_message(chat_id, f"✅ پیام به `{target}` ارسال شد!", owner_keyboard())
+            else:
+                send_message(chat_id, "❌ خطا در ارسال!", owner_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ خطا!", owner_keyboard())
+        clear_all_pending(user_id)
+        return True
+
+    pui = db.get("pending_user_info", {}).get(user_id, {})
+    if pui.get("step") == "waiting_id":
+        target = text.strip()
+        u = db["users"].get(target)
+        if not u:
+            send_message(chat_id, "❌ کاربر یافت نشد!", owner_keyboard())
+        else:
+            send_message(chat_id, f"👤 **مشخصات کاربر**\n\n🆔 `{target}`\n📛 نام: {u.get('first_name', '?')}\n🔗 @{u.get('username') or 'ندارد'}\n🪙 سکه: {u.get('coins', 0):,}\n👥 دعوت: {u.get('invite_count', 0)}\n🚫 مسدود: {'بله' if target in db.get('banned', []) else 'خیر'}\n📝 دلیل مسدودیت: {u.get('ban_reason', 'ندارد')}", owner_keyboard())
+        clear_all_pending(user_id)
+        return True
+
+    ptr = db.get("pending_transfer", {}).get(user_id, {})
+    if ptr.get("step") == "waiting_id":
+        target = text.strip()
+        if not target.isdigit() or target == str(user_id):
+            send_message(chat_id, "❌ آیدی نامعتبر!", cancel_keyboard())
+            return True
+        set_pending(user_id, "pending_transfer", {"step": "waiting_amount", "target": target})
+        send_message(chat_id, "💰 مقدار سکه:", cancel_keyboard())
+        return True
+    if ptr.get("step") == "waiting_amount":
+        try:
+            amt = int(convert_number(text))
+            if amt <= 0:
+                raise ValueError
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+            return True
+        fee = get_setting("transfer_fee", TRANSFER_FEE)
+        if get_coins(user_id) < amt + fee:
+            send_message(chat_id, f"❌ موجودی کافی نیست! نیاز: {amt + fee}", cancel_keyboard())
+            return True
+        remove_coins(user_id, amt + fee)
+        add_coins(ptr["target"], amt)
+        save_db_async()
+        send_message(chat_id, f"✅ {amt:,} سکه به `{ptr['target']}` منتقل شد!\n💸 کارمزد: {fee}", owner_keyboard())
+        try:
+            send_message(int(ptr["target"]), f"💸 **{amt:,} سکه از طرف مدیریت دریافت کردی!**")
+        except Exception:
+            pass
+        clear_all_pending(user_id)
+        return True
+
+    pv = db.get("pending_vip", {}).get(user_id, {})
+    if pv.get("step") == "waiting_vip_sin":
+        try:
+            if text == "-":
+                vs = get_setting("vip_sin", 2)
+            else:
+                vs = int(convert_number(text))
+        except Exception:
+            send_message(chat_id, "❌ عدد یا - !", cancel_keyboard())
+            return True
+        set_pending(user_id, "pending_vip", {"step": "waiting_vip_time", "vip_sin": vs})
+        send_message(chat_id, "⏰ مدت VIP (دقیقه):", cancel_keyboard())
+        return True
+    if pv.get("step") == "waiting_vip_time":
+        try:
+            minutes = int(convert_number(text))
+        except Exception:
+            send_message(chat_id, "❌ عدد!", cancel_keyboard())
+            return True
+        expiry = datetime.now().timestamp() + minutes * 60
+        code = "VIP-" + "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+        with DB_LOCK:
+            db.setdefault("vip_users", {})[code] = {"expiry": expiry, "vip_sin": pv["vip_sin"], "used": False}
+        save_db_async()
+        clear_all_pending(user_id)
+        send_message(chat_id, f"✅ **کد VIP ساخته شد!**\n\n🔑 کد: `{code}`\n⏰ مدت: {minutes} دقیقه\n💰 سکه سین VIP: {pv['vip_sin']}", owner_keyboard())
+        return True
+
+    if db.get("pending_execute", {}).get(user_id, {}).get("step") == "waiting_code":
+        clear_all_pending(user_id)
+        send_message(chat_id, "⚠️ قابلیت اجرای کد به دلایل امنیتی غیرفعال است.", owner_keyboard())
+        return True
+    if db.get("pending_feature", {}).get(user_id, {}).get("step") == "waiting_code":
+        clear_all_pending(user_id)
+        send_message(chat_id, "⚠️ قابلیت اجرای قابلیت به دلایل امنیتی غیرفعال است.", owner_keyboard())
+        return True
+
+    pcs = db.get("pending_coin_setting", {}).get(user_id, {})
+    if pcs.get("type"):
+        try:
+            val = int(convert_number(text))
+            with DB_LOCK:
+                db["settings"][pcs["type"]] = val
+            save_db_async()
+            clear_all_pending(user_id)
+            kb = limits_keyboard() if pcs["type"] in ("min_sin", "min_member") else settings_keyboard()
+            send_message(chat_id, f"✅ **ذخیره شد: {val}**", kb)
+        except Exception:
+            send_message(chat_id, "❌ **عدد معتبر وارد کن!**", settings_keyboard())
+        return True
+
+    pg = db.get("pending_gift", {}).get(user_id, {})
+    if pg.get("step") == "waiting_coins":
+        try:
+            coins = int(convert_number(text))
+            set_pending(user_id, "pending_gift", {"step": "waiting_capacity", "coins": coins})
+            send_message(chat_id, "👥 **ظرفیت چند نفر؟**", cancel_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+    if pg.get("step") == "waiting_capacity":
+        try:
+            cap = int(convert_number(text))
+            code = "".join(random.choices(string.ascii_uppercase + string.digits, k=8))
+            with DB_LOCK:
+                db.setdefault("gift_codes", {})[code] = {"coins": pg["coins"], "capacity": cap, "used_by": [], "used": 0}
+            save_db_async()
+            clear_all_pending(user_id)
+            send_message(chat_id, f"🎁 **کد هدیه ساخته شد!**\n\nکد: `{code}`\n💰 {pg['coins']:,} سکه\n👥 {cap} نفر", owner_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+    if pg.get("step") == "waiting_invite_reward":
+        try:
+            val = int(convert_number(text))
+            with DB_LOCK:
+                db["settings"]["invite_reward"] = val
+            save_db_async()
+            clear_all_pending(user_id)
+            send_message(chat_id, f"✅ **سکه دعوت به {val} تغییر یافت!**", owner_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", owner_keyboard())
+        return True
+    if pg.get("step") == "waiting_banner":
+        with DB_LOCK:
+            db["join_banner"] = {"text": text}
+        save_db_async()
+        clear_all_pending(user_id)
+        send_message(chat_id, "✅ **بنر تغییر کرد!**", owner_keyboard())
+        return True
+
+    pp = db.get("pending_packet", {}).get(user_id, {})
+    if pp.get("step") == "waiting_coins":
+        try:
+            coins = int(convert_number(text))
+            set_pending(user_id, "pending_packet", {"step": "waiting_capacity", "coins": coins})
+            send_message(chat_id, "👥 **ظرفیت چند نفر؟**", cancel_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+    if pp.get("step") == "waiting_capacity":
+        try:
+            cap = int(convert_number(text))
+            set_pending(user_id, "pending_packet", {**pp, "step": "waiting_text", "capacity": cap})
+            send_message(chat_id, "📝 **متن پاکت را وارد کنید:**", cancel_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+    if pp.get("step") == "waiting_text":
+        set_pending(user_id, "pending_packet", {**pp, "step": "waiting_time", "text": text.strip()})
+        send_message(chat_id, "⏰ **چند ثانیه دیگه؟** (0 = الان)", cancel_keyboard())
+        return True
+    if pp.get("step") == "waiting_time":
+        try:
+            seconds = int(convert_number(text))
+            coins = pp["coins"]
+            cap = pp["capacity"]
+            ptext = pp["text"]
+            pid = str(int(time.time() * 1000))
+            if seconds <= 0:
+                with DB_LOCK:
+                    db.setdefault("coin_packets", {})[pid] = {"coins": coins, "capacity": cap, "text": ptext, "used_by": []}
+                kb = {"inline_keyboard": [[{"text": "🎁 باز کردن پاکت", "callback_data": f"packet_{pid}"}]]}
+                send_message(CHANNEL_ID, f"🎁 **سکه پاکت**\n\n{ptext}\n\n💰 هر نفر: {coins} سکه\n👥 ظرفیت: {cap}", kb)
+                send_message(chat_id, "✅ **پاکت الان ارسال شد!**", owner_keyboard())
+            else:
+                scheduled_time = datetime.now() + timedelta(seconds=seconds)
+                with DB_LOCK:
+                    db.setdefault("pending_packet_time", {})[pid] = {"coins": coins, "capacity": cap, "text": ptext, "scheduled_time": str(scheduled_time), "channel": CHANNEL_ID}
+                send_message(chat_id, f"✅ **پاکت زمان‌بندی شد!** (تا {seconds} ثانیه)", owner_keyboard())
+            clear_all_pending(user_id)
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+
+    pac = db.get("pending_add_coins", {}).get(user_id, {})
+    if pac.get("step") == "waiting_amount":
+        try:
+            amount = int(convert_number(text))
+            count = 0
+            with DB_LOCK:
+                for uid in list(db["users"].keys()):
+                    db["users"][uid]["coins"] = db["users"][uid].get("coins", 0) + amount
+                    count += 1
+            save_db_async()
+            clear_all_pending(user_id)
+            send_message(chat_id, f"✅ **{amount} سکه به {count} کاربر اضافه شد!**", owner_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+
+    pbc = db.get("pending_broadcast", {}).get(user_id, {})
+    if pbc.get("step") == "waiting_message":
+        clear_all_pending(user_id)
+        send_message(chat_id, "📢 **ارسال شروع شد...**", owner_keyboard())
+        executor.submit(broadcast_worker, user_id, text)
+        return True
+
+    pbg = db.get("pending_broadcast_groups", {}).get(user_id, {})
+    if pbg.get("step") == "waiting_message":
+        clear_all_pending(user_id)
+        send_message(chat_id, "📢 **ارسال به گروه‌ها شروع شد...**", owner_keyboard())
+        executor.submit(broadcast_to_groups_worker, user_id, text)
+        return True
+
+    pfa = db.get("pending_forward_all", {}).get(user_id, {})
+    if pfa.get("step") == "waiting_forward":
+        # ===== رفع باگ: from_chat_id = chat_id (نه forward_from_chat) =====
+        from_chat_id = chat_id
+        msg_id = message["message_id"]
+        clear_all_pending(user_id)
+        send_message(chat_id, "🚀 **شروع شد...**", owner_keyboard())
+        executor.submit(forward_to_all_worker, user_id, from_chat_id, msg_id)
+        return True
+
+    psc = db.get("pending_send_to_channel", {}).get(user_id, {})
+    if psc.get("step") == "waiting_link":
+        link = text.strip()
+        if "ble.ir/" in link:
+            cu = "@" + link.split("ble.ir/")[-1].strip("/")
+        elif link.startswith("@"):
+            cu = link
+        else:
+            send_message(chat_id, "❌ **لینک نامعتبر!**", cancel_keyboard())
+            return True
+        ci = get_chat(cu)
+        if not ci.get("ok"):
+            send_message(chat_id, "❌ **کانال پیدا نشد!**", cancel_keyboard())
+            return True
+        tcid = ci["result"]["id"]
+        set_pending(user_id, "pending_send_to_channel", {"step": "waiting_text", "chat_id": tcid})
+        send_message(chat_id, "📝 **متن پیام را وارد کنید:**", cancel_keyboard())
+        return True
+    if psc.get("step") == "waiting_text":
+        tcid = psc["chat_id"]
+        result = send_message(tcid, text)
+        clear_all_pending(user_id)
+        send_message(chat_id, "✅ **ارسال شد!**" if result.get("ok") else "❌ **خطا!**", owner_keyboard())
+        return True
+
+    ppo = db.get("pending_poll", {}).get(user_id, {})
+    if ppo.get("step") == "waiting_question":
+        set_pending(user_id, "pending_poll", {"step": "waiting_options", "question": text})
+        send_message(chat_id, "📝 **جواب‌ها (هر خط یه جواب):**", cancel_keyboard())
+        return True
+    if ppo.get("step") == "waiting_options":
+        options = [opt.strip() for opt in text.strip().split("\n") if opt.strip()]
+        if len(options) < 2:
+            send_message(chat_id, "❌ **حداقل ۲ جواب!**", cancel_keyboard())
+            return True
+        with DB_LOCK:
+            db["poll_counter"] = db.get("poll_counter", 0) + 1
+            poll_id = str(db["poll_counter"])
+            db.setdefault("polls", {})[poll_id] = {"question": ppo["question"], "options": options, "votes": {opt: [] for opt in options}, "creator": user_id}
+        save_db_async()
+        kb_rows = [[{"text": opt, "callback_data": f"poll_vote_{poll_id}_{i}"}] for i, opt in enumerate(options)]
+        kb = {"inline_keyboard": kb_rows}
+        sent = send_message(CHANNEL_ID, f"📊 **نظرسنجی**\n\n❓ {ppo['question']}\n\n🔘 **رای بده:**", kb)
+        if sent.get("ok"):
+            with DB_LOCK:
+                db["polls"][poll_id]["message_id"] = sent["result"]["message_id"]
+        clear_all_pending(user_id)
+        send_message(chat_id, "✅ **نظرسنجی ساخته شد!**", owner_keyboard())
+        return True
+
+    pcp = db.get("pending_channel_post", {}).get(user_id, {})
+    if pcp.get("step") == "waiting_text":
+        set_pending(user_id, "pending_channel_post", {"step": "waiting_seconds", "text": text})
+        send_message(chat_id, "⏰ **چند ثانیه دیگه؟**", cancel_keyboard())
+        return True
+    if pcp.get("step") == "waiting_seconds":
+        try:
+            seconds = int(convert_number(text))
+            scheduled_time = datetime.now() + timedelta(seconds=seconds)
+            pid = str(int(time.time() * 1000))
+            with DB_LOCK:
+                db.setdefault("scheduled_posts", {})[pid] = {"text": pcp["text"], "scheduled_time": str(scheduled_time), "channel": CHANNEL_ID}
+            clear_all_pending(user_id)
+            save_db_async()
+            send_message(chat_id, f"✅ **پست زمان‌بندی شد!** (تا {seconds} ثانیه)", owner_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ عدد معتبر!", cancel_keyboard())
+        return True
+
+    return False
+
+# ============================ Owner Buttons ============================
+def handle_owner_buttons(user_id, chat_id, text):
+    if text == "⚙️ تنظیم سکه":
+        send_message(chat_id, "⚙️ **تنظیم سکه**:", settings_keyboard())
+        return True
+    if text == "⚙️ تنظیم محدودیت‌ها":
+        send_message(chat_id, "⚙️ **تنظیم محدودیت‌ها**:", limits_keyboard())
+        return True
+    mapping = {
+        "👁️ سکه دیدم": "seen_reward", "📝 سکه سفارش سین": "sin_cost",
+        "👥 سکه سفارش عضو": "member_cost", "🪙 سکه عضو معمولی": "member_normal_reward",
+        "🛡️ سکه عضو تضمینی": "member_guaranteed_reward", "💎 سکه VIP": "vip_sin",
+        "💎 سکه VIP عضو تضمینی": "vip_member_guaranteed",
+        "💎 سکه VIP عضو معمولی": "vip_member_normal",
+        "🎁 هدیه روزانه VIP": "vip_daily_gift",
+        "👥 سکه دعوت VIP": "vip_invite_reward",
+        "💸 کارمزد انتقال": "transfer_fee",
+        "🎁 هدیه شروع": "start_gift", "📅 هدیه روزانه": "daily_gift",
+        "👥 سکه دعوت": "invite_reward", "🎡 زمان گردونه": "wheel_cooldown",
+        "⏰ مدت تضمینی": "guaranteed_hours", "💸 جریمه تضمینی": "guaranteed_penalty",
+        "↩️ برگشت تضمینی": "guaranteed_refund", "⏳ کول‌داون تضمینی": "guaranteed_cooldown",
+        "👥 هزینه عضو تضمینی": "guaranteed_cost", "⚠️ جریمه عضو معمولی": "normal_member_penalty",
+        "⏰ مدت عضو معمولی": "normal_member_hours", "🪙 سکه جریمه معمولی": "normal_member_coin_penalty",
+        "📝 حداقل سین": "min_sin", "👥 حداقل عضو": "min_member",
+    }
+    if text in mapping:
+        key = mapping[text]
+        cur = get_setting(key, 0)
+        set_pending(user_id, "pending_coin_setting", {"type": key})
+        send_message(chat_id, f"✏️ **{text}**\n\nمقدار فعلی: {cur}\n\nمقدار جدید را وارد کنید:", limits_keyboard() if key in ("min_sin", "min_member") else settings_keyboard())
+        return True
+    if text == "🚫 مسدود کردن":
+        set_pending(user_id, "pending_ban", {"step": "waiting_id"})
+        send_message(chat_id, "🚫 **آیدی عددی کاربر را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "✅ رفع مسدودیت":
+        set_pending(user_id, "pending_unban", {"step": "waiting_id"})
+        send_message(chat_id, "✅ **آیدی عددی کاربر را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "👑 افزودن ادمین" and user_id == str(OWNER_ID):
+        set_pending(user_id, "pending_admin", {"step": "waiting_id"})
+        send_message(chat_id, "👑 **آیدی عددی کاربر را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "🗑️ حذف ادمین" and user_id == str(OWNER_ID):
+        set_pending(user_id, "pending_remove_admin", {"step": "waiting_id"})
+        send_message(chat_id, "🗑️ **آیدی عددی کاربر را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "📨 پیام به کاربر":
+        set_pending(user_id, "pending_pm", {"step": "waiting_id"})
+        send_message(chat_id, "📨 **آیدی عددی کاربر را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "👤 مشخصات کاربر":
+        set_pending(user_id, "pending_user_info", {"step": "waiting_id"})
+        send_message(chat_id, "🆔 **آیدی عددی کاربر را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "💸 انتقال سکه" and user_id == str(OWNER_ID):
+        fee = get_setting("transfer_fee", TRANSFER_FEE)
+        set_pending(user_id, "pending_transfer", {"step": "waiting_id"})
+        send_message(chat_id, f"🆔 **آیدی مقصد را وارد کنید:**\n\n💸 کارمزد: {fee}", cancel_keyboard())
+        return True
+    if text == "⭐ ویژه VIP":
+        set_pending(user_id, "pending_vip", {"step": "waiting_vip_sin"})
+        send_message(chat_id, "💰 **سکه سین VIP چند باشد؟** (یا - برای پیش‌فرض)", cancel_keyboard())
+        return True
+    if text == "💻 اجرای کد":
+        set_pending(user_id, "pending_execute", {"step": "waiting_code"})
+        send_message(chat_id, "💻 **کد را وارد کنید:** (غیرفعال به دلایل امنیتی)", cancel_keyboard())
+        return True
+    if text == "💻 اجرای قابلیت":
+        set_pending(user_id, "pending_feature", {"step": "waiting_code"})
+        send_message(chat_id, "💻 **کد قابلیت را وارد کنید:** (غیرفعال به دلایل امنیتی)", cancel_keyboard())
+        return True
+    if text == "📊 آمار پیشرفته":
+        total_users = len(db["users"])
+        total_coins = sum(u.get("coins", 0) for u in db["users"].values())
+        spent = db["stats"].get("total_coins_spent", 0)
+        active_orders = len([o for o in db["orders"].values() if o["status"] == "active"])
+        active_members = len([o for o in db["member_orders"].values() if o["status"] == "active"])
+        guaranteed_count = len([o for o in db["member_orders"].values() if o.get("order_type") == "guaranteed" and o["status"] == "active"])
+        total_groups = len(db.get("group_targets", {}))
+        send_message(chat_id, f"📊 **آمار پیشرفته**\n\n👥 کل کاربران: {total_users}\n💰 سکه در گردش: {total_coins:,}\n💸 سکه خرج شده: {spent:,}\n📝 سفارش فعال سین: {active_orders}\n👥 سفارش فعال عضو: {active_members}\n🛡️ تضمینی: {guaranteed_count}\n👥 گروه‌های ثبت‌شده: {total_groups}\n🚫 بن: {len(db.get('banned', []))}\n👑 ادمین: {len(db.get('admins', []))}", owner_keyboard())
+        return True
+    if text == "📊 آمار کل":
+        stats = db["stats"]
+        send_message(chat_id, f"📊 **آمار کل**\n\n👥 کاربران: {len(db['users'])}\n📝 سفارش سین: {stats['total_orders']}\n✅ تکمیل سین: {stats['completed_orders']}\n👥 سفارش عضو: {stats.get('total_members', 0)}\n✅ تکمیل عضو: {stats.get('completed_members', 0)}\n💸 کارمزد: {stats.get('owner_earnings', 0)}", owner_keyboard())
+        return True
+    if text == "🎁 ساخت کد هدیه":
+        set_pending(user_id, "pending_gift", {"step": "waiting_coins"})
+        send_message(chat_id, "💰 **چند سکه؟**", owner_keyboard())
+        return True
+    if text == "📢 پیام همگانی":
+        set_pending(user_id, "pending_broadcast", {"step": "waiting_message"})
+        send_message(chat_id, "📢 **متن پیام همگانی رو بفرست:**", cancel_keyboard())
+        return True
+    if text == "📢 پیام به گروه‌ها":
+        set_pending(user_id, "pending_broadcast_groups", {"step": "waiting_message"})
+        send_message(chat_id, "📢 **متن پیام رو بفرست:**", cancel_keyboard())
+        return True
+    if text == "🚀 هدایت همگانی":
+        set_pending(user_id, "pending_forward_all", {"step": "waiting_forward"})
+        send_message(chat_id, "🚀 **پیام را فوروارد کنید:**", cancel_keyboard())
+        return True
+    if text == "📢 ارسال به کانال":
+        set_pending(user_id, "pending_send_to_channel", {"step": "waiting_link"})
+        send_message(chat_id, "📢 **لینک کانال را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "📊 نظرسنجی":
+        set_pending(user_id, "pending_poll", {"step": "waiting_question"})
+        send_message(chat_id, "📊 **سوال نظرسنجی را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "⏰ پست زمان‌بندی":
+        set_pending(user_id, "pending_channel_post", {"step": "waiting_text"})
+        send_message(chat_id, "📝 **متن پست را وارد کنید:**", cancel_keyboard())
+        return True
+    if text == "🎁 سکه پاکت":
+        set_pending(user_id, "pending_packet", {"step": "waiting_coins"})
+        send_message(chat_id, "💰 **چند سکه؟**", cancel_keyboard())
+        return True
+    if text == "🎁 تغییر سکه دعوت":
+        set_pending(user_id, "pending_gift", {"step": "waiting_invite_reward"})
+        send_message(chat_id, f"🎁 **سکه دعوت**\n\nمقدار فعلی: {get_setting('invite_reward', INVITE_REWARD)}\n\nمقدار جدید:", owner_keyboard())
+        return True
+    if text == "✏️ تغییر بنر دعوت":
+        set_pending(user_id, "pending_gift", {"step": "waiting_banner"})
+        send_message(chat_id, f"✏️ **بنر فعلی:**\n\n{db.get('join_banner', {}).get('text', '')}\n\n📝 **متن جدید:**", cancel_keyboard())
+        return True
+    if text == "💰 افزودن سکه به همه":
+        set_pending(user_id, "pending_add_coins", {"step": "waiting_amount"})
+        send_message(chat_id, "💰 **چند سکه؟**", owner_keyboard())
+        return True
+    if text == "🏆 رتبه‌بندی":
+        us = sorted(db["users"].items(), key=lambda x: x[1]["coins"], reverse=True)[:30]
+        msg = "🏆 **رتبه‌بندی ۳۰ نفر برتر:**\n\n"
+        for i, (uid, d) in enumerate(us, 1):
+            un = d.get("username") or "کاربر"
+            msg += f"{i}. @{un}\n   🆔 `{uid}`\n   🪙 {d.get('coins', 0):,} سکه\n   👥 {d.get('invite_count', 0)} دعوت\n─────────────────\n"
+        send_message(chat_id, msg, owner_keyboard())
+        return True
+    if text == "🛡️ ضدتقلب":
+        banned_count = len(db.get("banned", []))
+        send_message(chat_id, f"🛡️ **ضدتقلب**\n\n🚫 تعداد مسدود: {banned_count}", owner_keyboard())
+        return True
+    return False
+
+# ============================ Callback Handler ============================
+def handle_callback(callback):
+    try:
+        callback_id = callback["id"]
+        data = callback["data"]
+        user_id = str(callback["from"]["id"])
+        message = callback.get("message", {})
+        chat_id = message.get("chat", {}).get("id", CHANNEL_ID)
+        if data.startswith(("unban_approve_", "unban_reject_")):
+            if user_id != str(OWNER_ID):
+                answer_callback(callback_id, "❌ دسترسی ندارید!", show_alert=True); return
+        if data.startswith(("ticket_reply_", "ticket_reject_", "ticket_next_")):
+            if user_id != str(OWNER_ID) and not is_admin(user_id):
+                answer_callback(callback_id, "❌ دسترسی ندارید!", show_alert=True); return
+        if is_banned(user_id) and not data.startswith("request_unban") and not data.startswith("unban_"):
+            answer_callback(callback_id, "🚫 شما مسدود هستید.", show_alert=True); return
+        if data == "check_join":
+            if check_all_joins(user_id):
+                user = get_user(user_id)
+                if not user.get("got_start_gift"):
+                    add_coins(user_id, get_setting("start_gift", START_GIFT))
+                    with DB_LOCK:
+                        user["got_start_gift"] = True
+                    save_db_async()
+                    answer_callback(callback_id, f"✅ عضو شدی! 🎁 {get_setting('start_gift', START_GIFT)} سکه!")
+                    send_message(user_id, f"✅ **عضو شدی!** 🎉\n\n🎁 {get_setting('start_gift', START_GIFT)} سکه هدیه!", main_keyboard(user_id))
+                else:
+                    answer_callback(callback_id, "✅ عضو شدی!")
+                    send_message(user_id, "✅ **حالا استفاده کن!**", main_keyboard(user_id))
+                inviter_id = user.get("invited_by")
+                if inviter_id and inviter_id != user_id and not user.get("invite_reward_paid"):
+                    try:
+                        with DB_LOCK:
+                            inviter = get_user(inviter_id)
+                            add_coins(inviter_id, get_setting("invite_reward", INVITE_REWARD))
+                            inviter["invite_count"] = inviter.get("invite_count", 0) + 1
+                            user["invite_reward_paid"] = True
+                        save_db_async()
+                        send_message(int(inviter_id), f"🎉 **کاربر عضو کانال هم شد!**\n\n👤 کاربر: {user.get('username') or user_id}\n🎁 **{get_setting('invite_reward', INVITE_REWARD)} سکه بهت اهدا شد!** 💰\n💰 موجودی: {get_coins(inviter_id):,} سکه")
+                    except Exception:
+                        pass
+            else:
+                answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
+                must_join(user_id)
+            return
+        if data == "back_to_main":
+            answer_callback(callback_id)
+            send_message(user_id, "🏠 **منوی اصلی:**", main_keyboard(user_id))
+            return
+        if data == "copy_id":
+            # ===== کپی آیدی با copy_text (طبق مستندات بله) =====
+            answer_callback(callback_id, "✅ آیدی کپی شد!", show_alert=True)
+            return
+        if data == "spin_wheel":
+            can, remaining = can_spin_wheel(user_id)
+            if not can:
+                h = remaining // 3600
+                m = (remaining % 3600) // 60
+                s = remaining % 60
+                answer_callback(callback_id, f"⏰ صبر! {h}h {m}m {s}s", show_alert=True); return
+            prize = spin_wheel()
+            user = get_user(user_id)
+            with DB_LOCK:
+                user["last_wheel"] = str(datetime.now())
+            if prize["coins"] == 0:
+                save_db_async()
+                answer_callback(callback_id, "😢 پوچ! 🍀 دفعه بعد!", show_alert=True); return
+            add_coins(user_id, prize["coins"])
+            save_db_async()
+            answer_callback(callback_id, f"🎉 {prize['emoji']} {prize['coins']} سکه!", show_alert=True)
+            return
+        if data.startswith("packet_"):
+            pid = data.replace("packet_", "")
+            if pid not in db.get("coin_packets", {}):
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            p = db["coin_packets"][pid]
+            if str(user_id) in p["used_by"]:
+                answer_callback(callback_id, "⚠️ قبلاً باز کردی!", show_alert=True); return
+            if len(p["used_by"]) >= p["capacity"]:
+                answer_callback(callback_id, "😢 دیر رسیدی!", show_alert=True); return
+            p["used_by"].append(str(user_id))
+            amount = p.get("coins", 0)
+            add_coins(user_id, amount)
+            save_db_async()
+            answer_callback(callback_id, f"🎉 {amount} سکه گرفتی!", show_alert=True)
+            return
+        if data.startswith("seen_"):
+            oid = data.replace("seen_", "")
+            if oid not in db["orders"]:
+                answer_callback(callback_id, "❌ نیست!"); return
+            order = db["orders"][oid]
+            if order["status"] != "active":
+                answer_callback(callback_id, "✅ تکمیل شده!"); return
+            if str(user_id) in db["seen_records"].get(oid, []):
+                answer_callback(callback_id, "⚠️ قبلاً دیدم زدی!"); return
+            with DB_LOCK:
+                db["seen_records"][oid].append(str(user_id))
+                order["seen_count"] += 1
+            reward = get_setting("seen_reward", SEEN_REWARD)
+            if is_vip(user_id):
+                reward = get_setting("vip_sin", 2)
+            add_coins(user_id, reward)
+            ns = order["seen_count"]
+            count = order["count"]
+            onum = order.get("order_number", "?")
+            answer_callback(callback_id, f"👁️ +{reward} سکه! 💰 موجودی: {get_coins(user_id):,}")
+            if order.get("reply_message_id"):
+                kb = {"inline_keyboard": [[{"text": "👁️ دیدم", "callback_data": f"seen_{oid}"}, {"text": "🤖 ربات", "url": BOT_LINK}], [{"text": "🚨 گزارش", "callback_data": f"report_{oid}"}]]}
+                try:
+                    edit_message_text(CHANNEL_ID, order["reply_message_id"], f"📋 **سفارش سین**\n\n👤 درخواستی: {count}\n👁️ خورده: {ns}\n#{onum}", kb)
+                except Exception:
+                    pass
+            if ns >= count:
+                order["status"] = "completed"
+                db["stats"]["completed_orders"] += 1
+                save_db_async()
+                for _ in range(3):
+                    r = delete_message(CHANNEL_ID, order["message_id"])
+                    if r.get("ok"):
+                        db["stats"]["deleted_messages"] = db["stats"].get("deleted_messages", 0) + 1
+                        break
+                    time.sleep(0.5)
+                if order.get("reply_message_id"):
+                    for _ in range(3):
+                        r = delete_message(CHANNEL_ID, order["reply_message_id"])
+                        if r.get("ok"):
+                            db["stats"]["deleted_messages"] = db["stats"].get("deleted_messages", 0) + 1
+                            break
+                        time.sleep(0.5)
+                try:
+                    send_message(int(order["user_id"]), f"🎉 **تبریک داداش!**\n\n🔢 **{count}** سین درخواستی تو کامل خورد!\n📩 پیام از کانال حذف شد.", main_keyboard(order["user_id"]))
+                except Exception:
+                    pass
+            save_db_async()
+            return
+        if data.startswith("mjoin_"):
+            mid = data.replace("mjoin_", "")
+            if mid not in db["member_orders"]:
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            order = db["member_orders"][mid]
+            if order["status"] != "active":
+                answer_callback(callback_id, "✅ تکمیل شده!", show_alert=True); return
+            if str(user_id) in db["member_records"].get(mid, []):
+                answer_callback(callback_id, "⚠️ قبلاً عضو شدی!", show_alert=True); return
+            if order.get("user_id") == str(user_id):
+                answer_callback(callback_id, "❌ توی سفارش خودت نشو!", show_alert=True); return
+            tcid = order["chat_id"]
+            if order.get("order_type") == "guaranteed":
+                user_t = get_user(user_id)
+                times = user_t.get("last_guaranteed_times", {})
+                last = times.get(str(tcid))
+                if last:
+                    try:
+                        lt = datetime.fromisoformat(last)
+                        cooldown = get_setting("guaranteed_cooldown", GUARANTEED_COOLDOWN)
+                        diff = (datetime.now() - lt).total_seconds()
+                        if diff < cooldown:
+                            rem = int(cooldown - diff)
+                            answer_callback(callback_id, f"⏰ صبر! {rem // 60}m {rem % 60}s", show_alert=True); return
+                    except Exception:
+                        pass
+            ms = get_chat_member(tcid, user_id)
+            if not ms.get("ok"):
+                answer_callback(callback_id, "❌ خطا در بررسی عضویت!", show_alert=True); return
+            res = ms["result"]
+            status = res["status"]
+            if status in ("member", "administrator", "creator"):
+                is_member = True
+            elif status == "restricted":
+                is_member = res.get("is_member", False)
+            else:
+                is_member = False
+            if not is_member:
+                # ===== نوتیفیکیشن جدید (فقط برای عضو نشده) =====
+                answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
+                type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
+                kb = {"inline_keyboard": [
+                    [{"text": f"🔗 عضویت در {type_label}", "url": order.get("channel_url", order["link"])}],
+                    [{"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}],
+                ]}
+                send_message(user_id, f"❌ **هنوز عضو نشدی!**\n\n📢 لطفاً اول عضو {type_label} شو، بعد دکمه «✅ عضو شدم» رو بزن.", kb)
                 return
-            cl.send(uid, child_renew_txt(fm, len(vis)), rkb([["تمدید ربات"],["/start","/stop"]])); return
-        cl.send(uid, fm.get("config",{}).get("welcome","سلام!"), child_kb(fm.get("config",{}))); return
-    if txt == "تمدید ربات":
-        vis = cstore(bid).read().get("renewal_visitors",[])
-        cl.send(uid, child_renew_txt(meta, len(vis)), rkb([["تمدید ربات"],["/start","/stop"]])); return
-    fm = get_bm(bid) or meta
-    if pdt(fm.get("expires_at")) <= utc() or fm.get("status") == "expired":
-        vis = cstore(bid).read().get("renewal_visitors",[])
-        cl.send(uid, child_renew_txt(fm, len(vis)), rkb([["تمدید ربات"],["/start","/stop"]])); return
-    if not u.get("opted_in", True): return
-    cfg = fm.get("config",{}); norm = txt.casefold()
-    for k, v in cfg.get("auto_replies",{}).items():
-        if str(k).casefold() in norm: cl.send(uid, str(v), child_kb(cfg)); return
-    if fm.get("ai_mode") == "translator":
-        try:
-            ans = gapgpt([{"role":"system","content":"تو فقط موتور ترجمه‌ای. فقط ترجمه کن."},{"role":"user","content":txt[:2500]}], mt=800)
-            cl.send(uid, ans[:3500], child_kb(cfg))
-        except Exception:
-            log.exception("translator"); cl.send(uid, "سرویس ترجمه در دسترس نیست.", child_kb(cfg))
-    else:
-        cl.send(uid, "این ربات برای کاربرد مشخص طراحی شده. از دکمه‌ها استفاده کن.", child_kb(cfg))
-
-def child_poll(bid):
-    log.info(f"child poll {bid}")
-    while not STOP.is_set():
-        try:
-            meta = get_bm(bid)
-            if not meta or meta.get("status") in {"deleted","blocked"} or not meta.get("token_enc"):
-                log.info(f"child {bid} stopped"); return
-            tok = dec(meta["token_enc"]); cl = Client(tok); s = cstore(bid)
-            cur = s.read(); lu = cur.get("last_update")
-            off = (int(lu)+1) if lu is not None else None
-            if not cur.get("bootstrapped"):
-                try: cl.call("deleteWebhook", {})
+            # ===== عضو شد - پاداش با در نظر گرفتن VIP =====
+            with DB_LOCK:
+                db["member_records"].setdefault(mid, []).append(str(user_id))
+                order["seen_count"] += 1
+            reward = order.get("reward", MEMBER_NORMAL_REWARD)
+            if is_vip(user_id):
+                if order.get("order_type") == "guaranteed":
+                    reward = get_setting("vip_member_guaranteed", 14)
+                else:
+                    reward = get_setting("vip_member_normal", 6)
+            add_coins(user_id, reward)
+            user = get_user(user_id)
+            if order.get("order_type") == "guaranteed":
+                with DB_LOCK:
+                    user.setdefault("last_guaranteed_times", {})[str(tcid)] = str(datetime.now())
+                    hours = get_setting("guaranteed_hours", GUARANTEED_HOURS)
+                    deadline = datetime.now() + timedelta(hours=hours)
+                    user.setdefault("guaranteed_members", {})[mid] = {"joined_at": str(datetime.now()), "deadline": str(deadline)}
+                save_db_async()
+            ns = order["seen_count"]
+            count = order["count"]
+            mnum = order.get("order_number", "?")
+            answer_callback(callback_id, f"🎉 **عضوی شدی!** +{reward} سکه 💰 موجودی: {get_coins(user_id):,}", show_alert=True)
+            if order.get("message_id"):
+                tname = "معمولی" if order.get("order_type") == "normal" else "تضمینی"
+                type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
+                kb = {"inline_keyboard": [[{"text": f"🪙 {reward} سکه!", "callback_data": f"info_{mid}"}], [{"text": f"🔗 عضویت در {type_label}", "url": order.get("channel_url", order["link"])}, {"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}], [{"text": "🚨 گزارش", "callback_data": f"mreport_{mid}"}, {"text": "🤖 ربات", "url": BOT_LINK}]]}
+                try:
+                    edit_message_text(CHANNEL_ID, order["message_id"], f"📋 **سفارش عضو ({type_label}) - {tname}**\n\n🔗 {order['link']}\n👥 درخواستی: {count}\n✅ عضو شده: {ns}\n#{mnum}", kb)
+                except Exception:
+                    pass
+            if ns >= count:
+                order["status"] = "completed"
+                db["stats"]["completed_members"] = db["stats"].get("completed_members", 0) + 1
+                save_db_async()
+                if order.get("message_id"):
+                    for _ in range(3):
+                        r = delete_message(CHANNEL_ID, order["message_id"])
+                        if r.get("ok"):
+                            db["stats"]["deleted_messages"] = db["stats"].get("deleted_messages", 0) + 1
+                            break
+                        time.sleep(0.5)
+                try:
+                    send_message(int(order["user_id"]), f"🎉 **تبریک!**\n\n👥 **{count}** عضو کامل شد!\n📩 پیام از کانال حذف شد.", main_keyboard(order["user_id"]))
+                except Exception:
+                    pass
+            save_db_async()
+            return
+        if data == "admin_done":
+            pm = db.get("pending_members", {}).get(user_id, {})
+            if pm.get("step") != "waiting_admin":
+                answer_callback(callback_id, "❌ درخواست منقضی شده!", show_alert=True); return
+            cu = pm.get("chat_username", "")
+            ci = get_chat(cu)
+            if not ci.get("ok"):
+                answer_callback(callback_id, "❌ لینک نامعتبره!", show_alert=True); return
+            tcid = ci["result"]["id"]
+            chat_type = ci["result"].get("type", "channel")
+            if chat_type not in ("channel", "group", "supergroup"):
+                answer_callback(callback_id, "❌ فقط کانال یا گروه!", show_alert=True); return
+            ms = get_chat_member(tcid, int(TOKEN.split(":")[0]))
+            if not (ms.get("ok") and ms["result"]["status"] in ("administrator", "creator")):
+                answer_callback(callback_id, "❌ هنوز ادمین نشدم!", show_alert=True); return
+            link = pm["link"]
+            channel_url = pm["channel_url"]
+            set_pending(user_id, "pending_members", {"step": "waiting_type", "link": link, "chat_id": tcid, "chat_type": chat_type, "channel_url": channel_url})
+            answer_callback(callback_id, "✅ ادمین تأیید شد!")
+            type_label = "کانال" if chat_type == "channel" else "گروه"
+            send_message(user_id, f"📥 **نوع عضویت را انتخاب کنید ({type_label}):**\n\n━━━━━━━━━━━━━━━━\n🥉 **۱. نوع معمولی**\n💰 هزینه هر عضو: {get_setting('member_cost', MEMBER_COST)} سکه\n👤 کاربر می‌تونه هر وقت ترک کنه\n⭐ بستگی به جذابیت کانال/گروهت داره\n━━━━━━━━━━━━━━━━\n🥇 **۲. نوع تضمینی**\n💰 هزینه هر عضو: {get_setting('guaranteed_cost', 10)} سکه\n🛡️ کاربر {get_setting('guaranteed_hours', 48)} ساعت بمونه\n❌ اگه زودتر ترک کنه\n→ کاربر جریمه میشه\n→ سکه به شما برگشت\n━━━━━━━━━━━━━━━━\n\n🔢 لطفاً عدد ۱ یا ۲ را وارد کنید:", cancel_keyboard())
+            return
+        if data == "request_unban":
+            if not is_banned(user_id):
+                answer_callback(callback_id, "شما مسدود نیستید."); return
+            u = get_user(user_id)
+            if u.get("unban_request_sent"):
+                answer_callback(callback_id, "⏳ قبلاً درخواست دادی.", show_alert=True); return
+            set_pending(user_id, "pending_unban_request", {"step": "waiting_reason"})
+            answer_callback(callback_id, "📝 دلیلت رو بنویس.", show_alert=True)
+            send_message(user_id, "📝 **لطفاً دلیل خود را برای رفع مسدودی بنویسید:**", cancel_keyboard())
+            return
+        if data.startswith("unban_approve_"):
+            target = data.replace("unban_approve_", "")
+            with DB_LOCK:
+                if target in db.get("banned", []):
+                    db["banned"].remove(target)
+                if target in db.get("users", {}):
+                    db["users"][target]["ban_reason"] = ""
+                    db["users"][target]["unban_request_sent"] = False
+                    db["admin_warnings"].pop(target, None)
+            save_db_async()
+            answer_callback(callback_id, "✅ رفع مسدودی انجام شد.")
+            send_message(int(target), "✅ **شما با موفقیت رفع مسدود شدید!**\n\n🙏 لطفاً دوباره آن را تکرار نکنید.\n⚠️ اگر دوباره تکرار کنید، ممکن است دیگر رفع مسدود نشوید.")
+            return
+        if data.startswith("unban_reject_"):
+            target = data.replace("unban_reject_", "")
+            answer_callback(callback_id, "❌ رد شد.")
+            send_message(int(target), "❌ **درخواست رفع مسدودی شما رد شد.**")
+            return
+        if data.startswith("ticket_reply_"):
+            tid = data.replace("ticket_reply_", "")
+            if tid not in db.get("support_tickets", {}):
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            set_pending(user_id, "pending_support_reply", {"step": "waiting_reply", "ticket_id": tid})
+            answer_callback(callback_id, "📝 جوابت رو بفرست", show_alert=True)
+            send_message(user_id, "📝 **پاسخ را وارد کنید:**", cancel_keyboard())
+            return
+        if data.startswith("ticket_reject_"):
+            tid = data.replace("ticket_reject_", "")
+            if tid in db.get("support_tickets", {}):
+                db["support_tickets"][tid]["status"] = "rejected"
+                save_db_async()
+            answer_callback(callback_id, "❌ رد شد!", show_alert=True)
+            return
+        if data.startswith("report_"):
+            oid = data.replace("report_", "")
+            if oid not in db["orders"]:
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            order = db["orders"][oid]
+            rn = callback["from"].get("username", "نامشخص")
+            answer_callback(callback_id, "🚨 ثبت شد!", show_alert=True)
+            try: send_message(int(OWNER_ID), f"🚨 **گزارش سین**\n\n👤 @{rn} (`{user_id}`)\n👤 سفارش: `{order['user_id']}`\n📝 #{order.get('order_number', '?')}\n🔗 `{order['message_id']}`")
+            except Exception: pass
+            return
+        if data.startswith("mreport_"):
+            mid = data.replace("mreport_", "")
+            if mid not in db["member_orders"]:
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            order = db["member_orders"][mid]
+            rn = callback["from"].get("username", "نامشخص")
+            answer_callback(callback_id, "🚨 ثبت شد!", show_alert=True)
+            try: send_message(int(OWNER_ID), f"🚨 **گزارش عضو**\n\n👤 @{rn} (`{user_id}`)\n👤 سفارش: `{order['user_id']}`\n📝 #{order.get('order_number', '?')}\n🔗 {order['link']}")
+            except Exception: pass
+            return
+        if data.startswith("info_"):
+            mid = data.replace("info_", "")
+            o = db["member_orders"].get(mid, {})
+            reward = o.get("reward", 3)
+            if o.get("order_type") == "guaranteed":
+                answer_callback(callback_id, f"🪙 {reward} سکه! باید {get_setting('guaranteed_hours', 48)} ساعت بمونی!", show_alert=True)
+            else:
+                answer_callback(callback_id, f"🪙 {reward} سکه!", show_alert=True)
+            return
+        if data.startswith("ticket_next_"):
+            open_tickets = [(k, v) for k, v in db.get("support_tickets", {}).items() if v.get("status") == "open"]
+            if not open_tickets:
+                answer_callback(callback_id, "✅ تیکت باز نیست!", show_alert=True); return
+            k, v = open_tickets[0]
+            kb = {"inline_keyboard": [[{"text": "❌ رد", "callback_data": f"ticket_reject_{k}"}], [{"text": "📝 جواب", "callback_data": f"ticket_reply_{k}"}], [{"text": "⏳ بعدی", "callback_data": f"ticket_next_{k}"}]]}
+            answer_callback(callback_id)
+            send_message(user_id, f"💬 **پشتیبانی** #{k}\n\n👤 {v.get('name', '?')}\n🆔 {v['user_id']}\n\n📝 {v['text']}", kb)
+            return
+        if data.startswith("poll_vote_"):
+            parts = data.replace("poll_vote_", "").split("_")
+            if len(parts) < 2:
+                answer_callback(callback_id, "❌ خطا!", show_alert=True); return
+            poll_id = parts[0]
+            try: opt_index = int(parts[1])
+            except Exception: answer_callback(callback_id, "❌ خطا!", show_alert=True); return
+            if poll_id not in db.get("polls", {}):
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            poll = db["polls"][poll_id]
+            options = poll.get("options", [])
+            if opt_index >= len(options):
+                answer_callback(callback_id, "❌ گزینه نیست!", show_alert=True); return
+            selected = options[opt_index]
+            votes = poll.get("votes", {})
+            already = False
+            for opt, voters in votes.items():
+                if str(user_id) in voters:
+                    if opt == selected:
+                        votes[opt].remove(str(user_id)); already = True
+                        answer_callback(callback_id, "🗑️ رای برداشته شد!", show_alert=True); break
+                    else:
+                        votes[opt].remove(str(user_id)); votes[selected].append(str(user_id)); already = True
+                        answer_callback(callback_id, f"✅ رای تغییر یافت: {selected}", show_alert=True); break
+            if not already:
+                votes.setdefault(selected, []).append(str(user_id))
+                answer_callback(callback_id, f"✅ رای ثبت شد: {selected}", show_alert=True)
+            total = sum(len(v) for v in votes.values())
+            results = sorted([{"opt": opt, "count": len(votes.get(opt, [])), "percent": (len(votes.get(opt, [])) / total * 100 if total else 0)} for opt in options], key=lambda x: x["count"], reverse=True)
+            medals = ["🥇", "🥈", "🥉"]
+            new_text = f"📊 **نظرسنجی**\n\n❓ {poll['question']}\n\n━━━━━━━━━━━━━━━━\n"
+            for i, r in enumerate(results):
+                medal = medals[i] if i < 3 and r["count"] > 0 else "❌"
+                new_text += f"{medal} {r['opt']} — {r['percent']:.0f}٪ ({r['count']} رای)\n"
+            new_text += f"━━━━━━━━━━━━━━━━\n\n👥 کل: {total}\n\n🔘 **رای بده:**"
+            kb = {"inline_keyboard": [[{"text": opt, "callback_data": f"poll_vote_{poll_id}_{i}"}] for i, opt in enumerate(options)]}
+            if poll.get("message_id"):
+                try: edit_message_text(CHANNEL_ID, poll["message_id"], new_text, kb)
                 except Exception: pass
-                old = cl.updates(off=None, t=0)
-                nw = max([int(u.get("update_id",0)) for u in old] or [0])
-                s.update(lambda db: db.update({"last_update": nw, "bootstrapped": True}))
-                off = nw + 1
-            ups = cl.updates(off=off, t=PTMO)
-            for up in ups:
-                i = int(up.get("update_id",0))
-                s.update(lambda db, x=i: db.__setitem__("last_update", max(int(db.get("last_update") or 0), x)))
-                if up.get("message"):
-                    try: process_child_msg(bid, up["message"])
-                    except Exception: log.exception(f"child {bid} upd {i}")
-        except APIErr as ex:
-            log.warning(f"child {bid} api: {ex}"); time.sleep(3)
-        except Exception:
-            log.exception(f"child {bid} crash"); time.sleep(5)
+            save_db_async()
+            return
+        if data.startswith("bc_gift_"):
+            parts = data.split("_")
+            if len(parts) < 4:
+                answer_callback(callback_id, "❌ خطا!", show_alert=True); return
+            coins = int(parts[2])
+            gid = f"bc_gift_{coins}_{parts[3]}"
+            gifts = db.get("bc_gifts", {})
+            if gid not in gifts:
+                answer_callback(callback_id, "❌ نیست!", show_alert=True); return
+            gift = gifts[gid]
+            if str(user_id) in gift["used"]:
+                answer_callback(callback_id, "⚠️ قبلاً گرفتی!", show_alert=True); return
+            gift["used"].append(str(user_id))
+            add_coins(user_id, coins)
+            save_db_async()
+            answer_callback(callback_id, f"🎉 {coins} سکه!", show_alert=True)
+            return
+        if data.startswith("msg_to_user_"):
+            target = data.replace("msg_to_user_", "")
+            set_pending(user_id, "pending_msg_to_user", {"step": "waiting_message", "target": target})
+            answer_callback(callback_id, "📝 پیام رو بفرست", show_alert=True)
+            send_message(user_id, f"📝 **پیام به کاربر `{target}`:**", cancel_keyboard())
+            return
+        if data.startswith("ban_user_"):
+            target = data.replace("ban_user_", "")
+            with DB_LOCK:
+                db.setdefault("banned", [])
+                if target not in db["banned"]:
+                    db["banned"].append(target)
+                get_user(target)["ban_reason"] = "تخلف در ادمینی کانال/گروه"
+            save_db_async()
+            answer_callback(callback_id, "🚫 مسدود شد!")
+            try:
+                send_message(int(target), "🚫 **شما مسدود شدید!**\n\n⚠️ دلیل: تخلف در ادمینی کانال/گروه.\n\n📩 **درخواست رفع مسدودی**",
+                             {"inline_keyboard": [[{"text": "📩 درخواست رفع مسدودی", "callback_data": "request_unban"}]]})
+            except Exception:
+                pass
+            return
+        answer_callback(callback_id)
+    except Exception as e:
+        print(f"⚠️ خطا callback: {e}")
 
-STOP = threading.Event()
-BPOOL = ThreadPoolExecutor(max_workers=MAXP, thread_name_prefix="cp")
-WORKERS = {}; WLOCK = threading.RLock()
+last_update_id = 0
 
-def ensure_worker(bid):
-    with WLOCK:
-        old = WORKERS.get(str(bid))
-        if old and not old.done(): return
-        if len([f for f in WORKERS.values() if not f.done()]) >= MAXP:
-            log.warning(f"max pollers; {bid} waits"); return
-        WORKERS[str(bid)] = BPOOL.submit(child_poll, str(bid))
-
-def master_poll():
-    log.info("master poll start")
-    while not STOP.is_set():
+def poll_loop():
+    global last_update_id
+    api_call("deleteWebhook", {})
+    while True:
         try:
-            d = MDB.read(); lu = d.get("meta",{}).get("master_offset")
-            off = (int(lu)+1) if lu is not None else None
-            ups = MC.updates(off=off, t=PTMO)
-            for up in ups:
-                i = int(up.get("update_id",0))
-                MDB.update(lambda db, x=i: db["meta"].__setitem__("master_offset", max(int(db["meta"].get("master_offset") or 0), x)))
-                if up.get("message"):
-                    try: process_master_msg(up["message"])
-                    except Exception: log.exception(f"master upd {i}")
-                elif up.get("callback_query"):
-                    try: process_master_cb(up["callback_query"])
-                    except Exception: log.exception(f"master cb {i}")
-        except APIErr as ex:
-            log.warning(f"master api: {ex}"); time.sleep(3)
-        except Exception:
-            log.exception("master crash"); time.sleep(5)
-
-def mem_mon():
-    while not STOP.is_set():
-        try:
-            d = MDB.read()
-            for ik, r in list(d.get("referrals",{}).items()):
-                st = r.get("status")
-                if st not in {"pending","credited"}: continue
-                iid = int(ik)
-                joined, err = check_mem(iid, force=True)
-                if err: continue
-                if st == "pending" and joined: credit_ref(iid)
-                elif st == "credited" and not joined:
-                    def rv(db, k=ik):
-                        ref = db.get("referrals",{}).get(k)
-                        if not ref or ref.get("status") != "credited": return None
-                        inv = int(ref["inviter_id"]); amt = int(ref.get("credited_amount",0))
-                        iu = get_u(db, inv); iu["coins"] = int(iu.get("coins",0)) - amt
-                        ref["status"]="reversed"; ref["reversed_at"]=iso()
-                        ledger(db, inv, -amt, "referral_left", k)
-                        return inv, amt, int(iu["coins"])
-                    res = MDB.update(rv)
-                    if res:
-                        inv, amt, bal = res
-                        sendm(inv, f"⚠️ <b>دعوت ناموفق!</b>\n━━━━━━━━━━━━━━━━━━\n❌ دوستت از کانال‌ها خارج شد.\n\n🔻 {amt} سکه کسر شد.\n💰 موجودی: {bal} سکه", mk(inv==OWNER))
-        except Exception: log.exception("mem_mon")
-        STOP.wait(5)
-
-def exp_mon():
-    while not STOP.is_set():
-        try:
-            d = MDB.read()
-            for bid, meta in d.get("bots",{}).items():
-                if meta.get("status") in {"deleted","blocked","expired"}: continue
-                if pdt(meta.get("expires_at")) <= utc():
-                    def ex(b, _db):
-                        if b.get("status")=="active" and pdt(b.get("expires_at")) <= utc():
-                            b["status"]="expired"; b["renewal_alert_sent"]=True; return True
-                        return False
-                    ch = upd_bm(bid, ex)
-                    if ch:
-                        ow = int(meta.get("owner_id",0))
-                        vis = len(cstore(bid).read().get("renewal_visitors",[]))
-                        nt = child_renew_txt(meta, vis)
-                        sendm(ow, "⏰ رباتت منقضی شد.\n" + nt, mk(ow==OWNER))
-                        try: child_send(meta, ow, nt, rkb([["تمدید ربات"],["/start","/stop"]]))
-                        except Exception: pass
-        except Exception: log.exception("exp_mon")
-        STOP.wait(30)
-
-def sup_workers():
-    while not STOP.is_set():
-        try:
-            d = MDB.read()
-            for bid, meta in d.get("bots",{}).items():
-                if meta.get("status") in {"active","expired"} and meta.get("token_enc"):
-                    ensure_worker(bid)
-        except Exception: log.exception("sup")
-        STOP.wait(10)
+            updates = api_call("getUpdates", {"offset": last_update_id + 1, "limit": 100, "timeout": 30})
+            if updates.get("ok") and updates.get("result"):
+                for up in updates["result"]:
+                    last_update_id = up["update_id"]
+                    if "message" in up:
+                        executor.submit(handle_message, up["message"])
+                    elif "callback_query" in up:
+                        executor.submit(handle_callback, up["callback_query"])
+            time.sleep(0.01)
+        except Exception as e:
+            print(f"⚠️ poll error: {e}")
+            time.sleep(1)
 
 app = Flask(__name__)
-@app.get("/")
-def h1(): return jsonify({"ok": True, "time": iso()})
-@app.get("/health")
-def h2(): return jsonify({"ok": True, "time": iso()})
 
-def start_bg():
-    try:
-        me = MC.me()
-        try: MC.call("deleteWebhook", {})
-        except Exception: pass
-        un = str(me.get("username",""))
-        MDB.update(lambda d: d["meta"].__setitem__("master_username", un))
-        log.info(f"master @{un}")
-    except Exception: log.exception("startup")
-    for t, n in [(master_poll,"mp"),(mem_mon,"mm"),(exp_mon,"em"),(sup_workers,"sw")]:
-        threading.Thread(target=t, name=n, daemon=True).start()
+@app.route("/", methods=["GET"])
+def home():
+    return "🤖 Hypersin Bale Bot (v16) is running!"
 
-def shutdown(*_):
-    log.info("shutdown"); STOP.set()
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "online", "users": len(db.get("users", {})), "groups": len(db.get("group_targets", {}))})
+
+@app.route(WEBHOOK_PATH, methods=["POST"])
+def webhook():
+    update = request.get_json(force=True, silent=True)
+    if update:
+        if "message" in update:
+            executor.submit(handle_message, update["message"])
+        elif "callback_query" in update:
+            executor.submit(handle_callback, update["callback_query"])
+    return "ok", 200
+
+def start_webhook():
+    url = f"{RENDER_URL}{WEBHOOK_PATH}"
+    r = api_call("setWebhook", {"url": url})
+    if r.get("ok"):
+        print(f"✅ Webhook set: {url}")
+    else:
+        print(f"⚠️ Webhook failed: {r}")
+
+def spin_wheel():
+    total = sum(p["weight"] for p in WHEEL_PRIZES)
+    r = random.randint(1, total)
+    cum = 0
+    for p in WHEEL_PRIZES:
+        cum += p["weight"]
+        if r <= cum: return p
+    return WHEEL_PRIZES[0]
+
+def can_spin_wheel(user_id):
+    user = get_user(user_id)
+    last = user.get("last_wheel")
+    if not last: return True, 0
     try:
-        BPOOL.shutdown(wait=False, cancel_futures=True)
-        SEND_POOL.shutdown(wait=False, cancel_futures=True)
-    except Exception: pass
+        lt = datetime.fromisoformat(last)
+        cooldown = get_setting("wheel_cooldown", WHEEL_COOLDOWN)
+        diff = (datetime.now() - lt).total_seconds()
+        if diff < cooldown: return False, int(cooldown - diff)
+        return True, 0
+    except Exception: return True, 0
+
+def handle_message(message):
+    try:
+        chat_id = message["chat"]["id"]
+        chat_type = message["chat"]["type"]
+        if chat_type in ("group", "supergroup"):
+            if "new_chat_member" in message:
+                nm = message["new_chat_member"]
+                nn = nm.get("first_name", "کاربر")
+                gn = message["chat"].get("title", "این گروه")
+                wt = (f"👋 **{nn}** عزیز، به گروه **{gn}** خوش اومدی! 🎉\n\n"
+                      f"امیدوارم اینجا روز خوبی داشته باشی! 🌟\n\n"
+                      f"🤖 من **ربات عضوگیر و سین‌زن هایپرسین** هستم!\n\n"
+                      f"🚀 آیدی من: @{BOT_USERNAME}")
+                send_message(chat_id, wt)
+            gid = str(chat_id)
+            with DB_LOCK:
+                if gid not in db.get("group_targets", {}):
+                    db.setdefault("group_targets", {})[gid] = {"title": message["chat"].get("title", "?"), "type": chat_type}
+            save_db_async()
+            return
+        if chat_type == "channel": return
+        user_id = str(message["from"]["id"])
+        text = message.get("text", "").strip()
+        name = message["from"].get("first_name", "داداش")
+        if is_banned(user_id):
+            if db.get("pending_unban_request", {}).get(user_id, {}).get("step") == "waiting_reason":
+                process_pending(user_id, chat_id, text, message)
+                return
+            reason = db["users"].get(user_id, {}).get("ban_reason", "تخلف از قوانین")
+            kb = {"inline_keyboard": [[{"text": "📩 درخواست رفع مسدودی", "callback_data": "request_unban"}]]}
+            send_message(chat_id, f"🚫 **شما مسدود شدید!**\n\n📝 دلیل: {reason}", kb)
+            return
+        username = message["from"].get("username", "")
+        if username:
+            with DB_LOCK:
+                get_user(user_id)["username"] = username
+            save_db_async()
+        with DB_LOCK:
+            get_user(user_id)["msg_count"] = get_user(user_id).get("msg_count", 0) + 1
+        if text.startswith("/start"):
+            parts = text.split(" ")
+            if len(parts) > 1:
+                inviter_id = parts[1]
+                if inviter_id != user_id:
+                    with DB_LOCK:
+                        u = get_user(user_id)
+                        if not u.get("invited_by"):
+                            u["invited_by"] = inviter_id
+                    try:
+                        send_message(int(inviter_id), f"🔔 **یه کاربر با لینک دعوت تو اومد!**\n\n👤 کاربر: {name}\n⏰ منتظر عضویت در کانال...")
+                    except Exception:
+                        pass
+            if not check_all_joins(user_id):
+                must_join(user_id)
+                return
+            user = get_user(user_id)
+            inviter_id = user.get("invited_by")
+            if inviter_id and inviter_id != user_id and not user.get("invite_reward_paid"):
+                try:
+                    with DB_LOCK:
+                        inviter = get_user(inviter_id)
+                        add_coins(inviter_id, get_setting("invite_reward", INVITE_REWARD))
+                        inviter["invite_count"] = inviter.get("invite_count", 0) + 1
+                        user["invite_reward_paid"] = True
+                    save_db_async()
+                    send_message(int(inviter_id), f"🎉 **کاربر عضو کانال هم شد!**\n\n👤 کاربر: {user.get('username') or user_id}\n🎁 **{get_setting('invite_reward', INVITE_REWARD)} سکه بهت اهدا شد!** 💰\n💰 موجودی: {get_coins(inviter_id):,} سکه")
+                except Exception:
+                    pass
+            if not user.get("got_start_gift"):
+                add_coins(user_id, get_setting("start_gift", START_GIFT))
+                with DB_LOCK:
+                    user["got_start_gift"] = True
+                save_db_async()
+                send_message(chat_id, f"👋 **سلام {name} جان!** 😎\n\n⚡ به هایپرسین خوش اومدی!\n🎁 **{get_setting('start_gift', START_GIFT)} سکه هدیه** بهت اضافه شد!\n💰 موجودی: {get_coins(user_id):,} سکه", main_keyboard(user_id))
+            else:
+                send_message(chat_id, f"👋 **سلام {name} جان!** 😎\n\nاز دکمه‌های زیر استفاده کن:", main_keyboard(user_id))
+            return
+        main_buttons = ["🪙 کسب سکه", "👁️ ثبت سفارش سین", "👥 ثبت سفارش عضو",
+            "💰 سکه‌های من", "🎁 زدن کد هدیه", "👥 دعوت دوستان",
+            "👤 حساب کاربری", "🎁 هدیه روزانه", "🎡 گردونه شانس",
+            "💬 پشتیبانی", "📖 راهنما", "👑 پنل مالک", "🔙 بازگشت"]
+        if text in main_buttons:
+            if not check_all_joins(user_id):
+                must_join(user_id)
+                return
+        if text in ("❌ لغو", "🔙 بازگشت"):
+            clear_all_pending(user_id)
+            send_message(chat_id, "🔙 **به منوی اصلی بازگشتی!**\n\nداداش، حالا می‌تونی یه گزینه دیگه رو انتخاب کنی. 👇", main_keyboard(user_id))
+            return
+        if process_pending(user_id, chat_id, text, message):
+            return
+        if text == "🪙 کسب سکه":
+            kb = {"inline_keyboard": [[{"text": "👁️ برو به کانال", "url": CHANNEL_LINK}]]}
+            send_message(chat_id, f"🔗 **برو کانال و «دیدم» بزن!** 💰\n\n{CHANNEL_LINK}", kb)
+            return
+        if text == "💰 سکه‌های من":
+            send_message(chat_id, f"💰 **موجودی تو: {get_coins(user_id):,} سکه** 🪙")
+            return
+        if text == "🎁 زدن کد هدیه":
+            set_pending(user_id, "pending_orders", {"step": "waiting_gift_code"})
+            send_message(chat_id, "🎁 **لطفاً کد هدیه رو وارد کن:**", cancel_keyboard())
+            return
+        if text == "🎁 هدیه روزانه":
+            user = get_user(user_id)
+            now = datetime.now()
+            last = user.get("last_daily")
+            if last:
+                lt = datetime.fromisoformat(last)
+                if now - lt < timedelta(hours=24):
+                    rem = timedelta(hours=24) - (now - lt)
+                    h = rem.seconds // 3600
+                    m = (rem.seconds % 3600) // 60
+                    send_message(chat_id, f"⏰ **{h} ساعت و {m} دقیقه دیگه بیا!**")
+                    return
+            daily = get_setting("vip_daily_gift", 20) if is_vip(user_id) else get_setting("daily_gift", DAILY_GIFT)
+            add_coins(user_id, daily)
+            with DB_LOCK:
+                user["last_daily"] = str(now)
+            save_db_async()
+            send_message(chat_id, f"🎁 **هدیه روزانه گرفتی!**\n\n🪙 +{daily} سکه\n💰 موجودی: {get_coins(user_id):,} سکه")
+            return
+        if text == "🎡 گردونه شانس":
+            can, remaining = can_spin_wheel(user_id)
+            if not can:
+                h = remaining // 3600
+                m = (remaining % 3600) // 60
+                send_message(chat_id, f"⏰ **{h} ساعت و {m} دقیقه دیگه بیا!**")
+                return
+            kb = {"inline_keyboard": [[{"text": "🎡 بچرخون!", "callback_data": "spin_wheel"}]]}
+            send_message(chat_id, "🎡 **گردونه شانس**\n\nجوایز: 💰۲۵ 💵۲۰ 📩۱۰ 🌟۵ 🎵پوچ\n\n🔘 بزن:", kb)
+            return
+        if text == "💬 پشتیبانی":
+            set_pending(user_id, "pending_support", {"step": "waiting"})
+            send_message(chat_id, "💬 **پشتیبانی**\n\nلطفاً پیامت رو بفرست تا کمکت کنیم!", cancel_keyboard())
+            return
+        if text == "👤 حساب کاربری":
+            u = get_user(user_id)
+            vip_status = "⭐ VIP" if is_vip(user_id) else "👤 عادی"
+            send_message(chat_id, f"👤 **حساب کاربری:**\n\n👤 نام: {name}\n🆔 آیدی: `{user_id}`\n📛 یوزرنیم: @{u['username'] if u['username'] else 'ندارد'}\n🪙 موجودی: {get_coins(user_id):,} سکه\n👥 دعوت کرده: {u.get('invite_count', 0)} نفر\n🎭 وضعیت: {vip_status}",
+                         {"inline_keyboard": [
+                             [{"text": "📋 کپی آیدی", "copy_text": {"text": str(user_id)}}],
+                             [{"text": "🔙 بازگشت", "callback_data": "back_to_main"}]
+                         ]})
+            return
+        if text == "👥 دعوت دوستان":
+            link = f"https://ble.ir/{BOT_USERNAME}?start={user_id}"
+            banner = db.get("join_banner", {}).get("text", "🔥 **هایپرسین**")
+            invite_text = f"{banner}\n{link}"
+            result = send_message(chat_id, invite_text)
+            if result.get("ok"):
+                msg_id = result["result"]["message_id"]
+                u = get_user(user_id)
+                reward = get_setting("vip_invite_reward", 30) if is_vip(user_id) else get_setting("invite_reward", INVITE_REWARD)
+                send_reply(chat_id, msg_id, f"🪙 با هر دعوت {reward} سکه هدیه بگیر! 🎁🔥\n\n👥 تعداد دعوت‌های تو: {u.get('invite_count', 0)} نفر")
+            return
+        if text == "📖 راهنما":
+            send_message(chat_id, f"📖 **راهنمای ربات هایپرسین** ⚡\n\n🤖 هایپرسین ترکیبی از ربات سین‌زن و عضوگیر است.\n\n👁️ **بخش سین‌زن**\n• هر سین = 🪙 {get_setting('sin_cost', 1)} سکه لازم است\n• حداقل سفارش: {get_setting('min_sin', 15)} سین\n\n👥 **بخش عضوگیر (کانال و گروه)**\n• هر عضو = 🪙 {get_setting('member_cost', 5)} سکه لازم دارد\n• حداقل سفارش: {get_setting('min_member', 3)} عضو\n• هم برای **کانال** و هم **گروه** قابل استفاده است\n\n💰 **انتقال سکه فقط در پنل مالک**\n\n💰 **روش‌های کسب سکه در کانال/گروه**\n• 👁️ دکمه «دیدم» رو بزن در کانال → +{get_setting('seen_reward', 1)} سکه\n• 👥 دکمه «عضو شدم» رو بزن در کانال/گروه → +{get_setting('member_normal_reward', 3)} سکه\n• 🎁 کد هدیه → دریافت سکه جایزه\n• 🎉 اولین عضویت در کانال ما → {get_setting('start_gift', 25)} سکه هدیه\n• 👥 دعوت دوستان → هر دعوت = {get_setting('invite_reward', 15)} سکه\n\n⚠️ **قوانین**\n• پیام‌های غیرقانونی ثبت نمی‌شه و شما از کانال حذف می‌شید\n\n✨ از استفاده از هایپرسین سپاسگزاریم")
+            return
+        if is_admin(user_id) and text == "👑 پنل مالک":
+            send_message(chat_id, "👑 **پنل مالک** 🚀", owner_keyboard())
+            return
+        if is_admin(user_id):
+            if handle_owner_buttons(user_id, chat_id, text):
+                return
+        if text == "👁️ ثبت سفارش سین":
+            set_pending(user_id, "pending_orders", {"step": "waiting_forward"})
+            send_message(chat_id, "📩 **لطفاً پیام مورد نظر را از کانال فوروارد کنید.**\n\n⚠️ حتماً باید از کانال فوروارد شود!\n📢 از هر کانالی می‌تونی فوروارد کنی.", cancel_keyboard())
+            return
+        if text == "👥 ثبت سفارش عضو":
+            set_pending(user_id, "pending_members", {"step": "waiting_link"})
+            send_message(chat_id, "📩 **لطفاً لینک کانال یا گروه مورد نظر را بفرستید.**\n\n⚠️ هم کانال و هم گروه قبول می‌شود!", cancel_keyboard())
+            return
+        if text == "📩 درخواست رفع مسدودی":
+            if not is_banned(user_id):
+                send_message(chat_id, "شما مسدود نیستید.")
+                return
+            u = get_user(user_id)
+            if u.get("unban_request_sent"):
+                send_message(chat_id, "⏳ شما قبلاً درخواست داده‌اید. لطفاً منتظر پاسخ باشید.")
+                return
+            set_pending(user_id, "pending_unban_request", {"step": "waiting_reason"})
+            send_message(chat_id, "📝 **لطفاً دلیل خود را برای رفع مسدودی بنویسید:**", cancel_keyboard())
+            return
+        if text.startswith("VIP-"):
+            code = text.strip()
+            if code in db.get("vip_users", {}):
+                vdata = db["vip_users"][code]
+                if vdata.get("used"):
+                    send_message(chat_id, "❌ **این کد قبلاً استفاده شده!**", main_keyboard(user_id))
+                    return
+                vdata["used"] = True
+                with DB_LOCK:
+                    db["vip_users"][user_id] = {"expiry": vdata["expiry"], "vip_sin": vdata.get("vip_sin", 2)}
+                    if code in db["vip_users"]:
+                        db["vip_users"].pop(code, None)
+                save_db_async()
+                rem = vdata["expiry"] - datetime.now().timestamp()
+                h = int(rem // 3600)
+                m = int((rem % 3600) // 60)
+                s = int(rem % 60)
+                send_message(chat_id, f"🎉 **تبریک! VIP شدی!**\n\n⏰ زمان باقی‌مونده: **{h} ساعت و {m} دقیقه و {s} ثانیه**\n💎 سکه VIP: **{vdata.get('vip_sin', 2)} سکه**\n\n⭐ از این به بعد، هر سین {vdata.get('vip_sin', 2)} سکه می‌گیری!", main_keyboard(user_id))
+            else:
+                send_message(chat_id, "❌ **کد نامعتبر!**", main_keyboard(user_id))
+            return
+        send_message(chat_id, "از منوی زیر استفاده کن:", main_keyboard(user_id))
+    except Exception as e:
+        print(f"⚠️ خطا handle_message: {e}")
 
 if __name__ == "__main__":
-    try:
-        signal.signal(signal.SIGTERM, shutdown)
-        signal.signal(signal.SIGINT, shutdown)
-    except (ValueError, OSError): log.warning("signals not supported")
-    start_bg()
-    app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)
+    for target in [
+        save_worker, check_guaranteed_members, check_admin_orders,
+        check_vip_expiry, check_scheduled_packets, check_scheduled_posts,
+    ]:
+        threading.Thread(target=target, daemon=True).start()
+    if RENDER_URL:
+        start_webhook()
+        print("🚀 Webhook mode")
+        app.run(host="0.0.0.0", port=PORT, threaded=True)
+    else:
+        threading.Thread(target=poll_loop, daemon=True).start()
+        print("🚀 Polling mode")
+        app.run(host="0.0.0.0", port=PORT, threaded=True)
