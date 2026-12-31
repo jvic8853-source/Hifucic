@@ -12,23 +12,18 @@ TOKEN = os.getenv("BALE_TOKEN", "11726691:R-3-Dk4ufHBFWRUzHhrggRP8YFQf8DIvx2E")
 BASE_URL = f"https://tapi.bale.ai/bot{TOKEN}"
 OWNER_ID = str(os.getenv("OWNER_ID", "1530477937"))
 
-# ===== لینک‌های عضویت اجباری (تضمینی) =====
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@uvuvuf").strip()
-if not CHANNEL_ID or CHANNEL_ID == "@":
-    CHANNEL_ID = "@uvuvuf"
-CHANNEL_LINK = f"https://ble.ir/{CHANNEL_ID.lstrip('@')}"
-
-CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@ibifphi").strip()
-if not CHANNEL_2_ID or CHANNEL_2_ID == "@":
-    CHANNEL_2_ID = "@ibifphi"
-CHANNEL_2_LINK = f"https://ble.ir/{CHANNEL_2_ID.lstrip('@')}"
+# ===== لینک‌های عضویت اجباری (هاردکد شده برای اطمینان کامل) =====
+CHANNEL_ID = "@uvuvuf"
+CHANNEL_LINK = "https://ble.ir/uvuvuf"
+CHANNEL_2_ID = "@ibifphi"
+CHANNEL_2_LINK = "https://ble.ir/ibifphi"
 
 BOT_USERNAME = "Idnuedyobot"
 BOT_LINK = f"https://ble.ir/{BOT_USERNAME}"
 RENDER_URL = os.getenv("RENDER_URL", "").strip()
 WEBHOOK_PATH = "/webhook"
 PORT = int(os.getenv("PORT", 10000))
-DB_FILE = "hypersin_bale_v18.json"
+DB_FILE = "hypersin_bale_v19.json"
 DB_LOCK = threading.RLock()
 SAVE_PENDING = False
 
@@ -58,9 +53,7 @@ WHEEL_PRIZES = [
     {"emoji": "🎵", "coins": 0, "weight": 5},
 ]
 
-# ============================ حذف Rate Limiter (سرعت حداکثری) ============================
-# محدودیت‌های نرخ کاملاً حذف شدند تا پاسخ‌دهی فوری باشد.
-
+# ============================ Store ============================
 def default_user():
     return {
         "coins": 0, "joined": False, "got_start_gift": False,
@@ -150,6 +143,7 @@ def save_worker():
 def save_db():
     save_db_async()
 
+# ============================ Helpers ============================
 def get_user(user_id):
     uid = str(user_id)
     with DB_LOCK:
@@ -206,12 +200,11 @@ def get_shamsi_date():
 def get_setting(key, default=0):
     return db.get("settings", {}).get(key, default)
 
-# ============================ API Client (بدون محدودیت سرعت) ============================
+# ============================ API Client (سرعت حداکثری) ============================
 session = requests.Session()
 session.headers.update({"Connection": "keep-alive", "Accept-Encoding": "gzip, deflate"})
 
 def api_call(method, data=None, timeout=5):
-    """ارسال درخواست به API بله بدون هیچ‌گونه محدودیت نرخ."""
     data = data or {}
     try:
         r = session.post(f"{BASE_URL}/{method}", data=data, timeout=timeout)
@@ -263,7 +256,7 @@ def get_chat_member(chat_id, user_id):
 def get_chat(chat_id):
     return api_call("getChat", {"chat_id": chat_id})
 
-# ============================ عضویت اجباری (با لینک تضمینی) ============================
+# ============================ عضویت اجباری ============================
 def check_membership(chat_id, user_id):
     r = get_chat_member(chat_id, user_id)
     if not r.get("ok"):
@@ -280,8 +273,8 @@ def check_all_joins(user_id):
 
 def must_join(user_id):
     kb = {"inline_keyboard": [
-        [{"text": "📢 عضویت در کانال اصلی", "url": CHANNEL_LINK}],
-        [{"text": "📢 عضویت در کانال دوم", "url": CHANNEL_2_LINK}],
+        [{"text": "📢 عضویت در کانال اصلی", "url": "https://ble.ir/uvuvuf"}],
+        [{"text": "📢 عضویت در کانال دوم", "url": "https://ble.ir/ibifphi"}],
         [{"text": "✅ عضو شدم", "callback_data": "check_join"}],
     ]}
     send_message(user_id, "🔒 **برای استفاده از ربات باید عضو بشی!**\n\n⚠️ **حتماً تو هر دو کانال عضو شو!**\n\n1️⃣ کانال اصلی\n2️⃣ کانال دوم\n\n✅ بعد دکمه «عضو شدم» رو بزن.", kb)
@@ -344,10 +337,9 @@ def limits_keyboard():
 def cancel_keyboard():
     return {"keyboard": [[{"text": "🔙 بازگشت"}]], "resize_keyboard": True}
 
-# ============================ Worker Threads (تعداد بیشتر) ============================
 executor = ThreadPoolExecutor(max_workers=200, thread_name_prefix="worker")
 
-# ============================ توابع پس‌زمینه ============================
+# ============================ Worker Threads ============================
 def check_guaranteed_members():
     while True:
         try:
@@ -387,19 +379,31 @@ def check_guaranteed_members():
                         continue
                     tcid = order["chat_id"]
                     r = None
-                    for attempt in range(3):
+                    for attempt in range(5):
                         r = get_chat_member(tcid, int(uid))
                         if r.get("ok"):
                             break
-                        time.sleep(0.5)
-                    if not r or not r.get("ok"):
+                        if r.get("error_code") == 404:
+                            break
+                        time.sleep(1)
+                    if r is None:
                         continue
-                    res = r["result"]
-                    status = res["status"]
-                    if status in ("member", "administrator", "creator", "restricted"):
-                        is_member = True
+                    if not r.get("ok"):
+                        if r.get("error_code") == 404:
+                            is_member = False
+                        else:
+                            continue
                     else:
-                        is_member = False
+                        res = r["result"]
+                        status = res["status"]
+                        if status in ("member", "administrator", "creator"):
+                            is_member = True
+                        elif status == "restricted":
+                            is_member = res.get("is_member", False)
+                        elif status in ("left", "kicked"):
+                            is_member = False
+                        else:
+                            is_member = False
                     if is_member:
                         continue
                     with DB_LOCK:
@@ -635,7 +639,7 @@ def clear_all_pending(user_id):
             db.get(k, {}).pop(user_id, None)
     save_db_async()
 
-# ============================ پردازش Pending ============================
+# ============================ Pending Processor ============================
 def process_pending(user_id, chat_id, text, message):
     pur = db.get("pending_unban_request", {}).get(user_id, {})
     if pur.get("step") == "waiting_reason":
@@ -654,6 +658,20 @@ def process_pending(user_id, chat_id, text, message):
         ]}
         send_message(int(OWNER_ID), f"📩 **درخواست رفع مسدودی**\n\n👤 کاربر: {u.get('first_name', '?')} (آیدی: `{user_id}`)\n📝 دلیل: {reason}", kb)
         send_message(chat_id, "✅ **درخواست شما ارسال شد. منتظر پاسخ باشید.**")
+        return True
+
+    pmu = db.get("pending_msg_to_user", {}).get(user_id, {})
+    if pmu.get("step") == "waiting_message":
+        target = pmu["target"]
+        try:
+            r = send_message(int(target), f"📨 **پیام از طرف مدیریت:**\n\n{text}")
+            if r.get("ok"):
+                send_message(chat_id, f"✅ پیام به `{target}` ارسال شد!", owner_keyboard())
+            else:
+                send_message(chat_id, "❌ خطا در ارسال!", owner_keyboard())
+        except Exception:
+            send_message(chat_id, "❌ خطا!", owner_keyboard())
+        clear_all_pending(user_id)
         return True
 
     po = db.get("pending_orders", {}).get(user_id, {})
@@ -1549,26 +1567,14 @@ def handle_callback(callback):
                     except Exception:
                         pass
             ms = get_chat_member(tcid, user_id)
-            if not ms.get("ok"):
-                if ms.get("error_code") == 404:
-                    answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
-                    type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
-                    kb = {"inline_keyboard": [
-                        [{"text": f"🔗 عضویت در {type_label}", "url": order.get("channel_url", order["link"])}],
-                        [{"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}],
-                    ]}
-                    send_message(user_id, f"❌ **هنوز عضو نشدی!**\n\n📢 لطفاً اول عضو {type_label} شو، بعد دکمه «✅ عضو شدم» رو بزن.", kb)
-                else:
-                    answer_callback(callback_id, "❌ خطا در بررسی عضویت!", show_alert=True)
-                return
-            res = ms["result"]
-            status = res["status"]
-            if status in ("member", "administrator", "creator"):
-                is_member = True
-            elif status == "restricted":
-                is_member = res.get("is_member", False)
-            else:
-                is_member = False
+            is_member = False
+            if ms.get("ok"):
+                res = ms["result"]
+                status = res["status"]
+                if status in ("member", "administrator", "creator"):
+                    is_member = True
+                elif status == "restricted":
+                    is_member = res.get("is_member", False)
             if not is_member:
                 answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
                 type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
@@ -1835,7 +1841,7 @@ app = Flask(__name__)
 
 @app.route("/", methods=["GET"])
 def home():
-    return "🤖 Hypersin Bale Bot (v18) is running!"
+    return "🤖 Hypersin Bale Bot (v19) is running!"
 
 @app.route("/health", methods=["GET"])
 def health():
