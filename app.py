@@ -11,16 +11,24 @@ from flask import Flask, jsonify, request
 TOKEN = os.getenv("BALE_TOKEN", "11726691:R-3-Dk4ufHBFWRUzHhrggRP8YFQf8DIvx2E")
 BASE_URL = f"https://tapi.bale.ai/bot{TOKEN}"
 OWNER_ID = str(os.getenv("OWNER_ID", "1530477937"))
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@uvuvuf")
+
+# ===== لینک‌های عضویت اجباری (تضمینی) =====
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@uvuvuf").strip()
+if not CHANNEL_ID or CHANNEL_ID == "@":
+    CHANNEL_ID = "@uvuvuf"
 CHANNEL_LINK = f"https://ble.ir/{CHANNEL_ID.lstrip('@')}"
-CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@ibifphi")
+
+CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@ibifphi").strip()
+if not CHANNEL_2_ID or CHANNEL_2_ID == "@":
+    CHANNEL_2_ID = "@ibifphi"
 CHANNEL_2_LINK = f"https://ble.ir/{CHANNEL_2_ID.lstrip('@')}"
+
 BOT_USERNAME = "Idnuedyobot"
 BOT_LINK = f"https://ble.ir/{BOT_USERNAME}"
 RENDER_URL = os.getenv("RENDER_URL", "").strip()
 WEBHOOK_PATH = "/webhook"
 PORT = int(os.getenv("PORT", 10000))
-DB_FILE = "hypersin_bale_v17.json"
+DB_FILE = "hypersin_bale_v18.json"
 DB_LOCK = threading.RLock()
 SAVE_PENDING = False
 
@@ -50,34 +58,8 @@ WHEEL_PRIZES = [
     {"emoji": "🎵", "coins": 0, "weight": 5},
 ]
 
-class TokenBucket:
-    def __init__(self, rate, capacity):
-        self.rate = rate; self.capacity = capacity; self.tokens = capacity
-        self.last = time.monotonic(); self.lock = threading.Lock()
-    def consume(self, n=1):
-        with self.lock:
-            now = time.monotonic()
-            self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
-            self.last = now
-            if self.tokens >= n:
-                self.tokens -= n; return True
-            return False
-    def wait_time(self, n=1):
-        with self.lock:
-            now = time.monotonic()
-            self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
-            self.last = now
-            return max(0.0, (n - self.tokens) / self.rate) if self.tokens < n else 0.0
-
-GLOBAL_LIMITER = TokenBucket(1.0, 20)
-CHAT_LIMITERS = {}
-CHAT_LIMITER_LOCK = threading.Lock()
-
-def get_chat_limiter(chat_id):
-    with CHAT_LIMITER_LOCK:
-        if chat_id not in CHAT_LIMITERS:
-            CHAT_LIMITERS[chat_id] = TokenBucket(1.0, 2)
-        return CHAT_LIMITERS[chat_id]
+# ============================ حذف Rate Limiter (سرعت حداکثری) ============================
+# محدودیت‌های نرخ کاملاً حذف شدند تا پاسخ‌دهی فوری باشد.
 
 def default_user():
     return {
@@ -224,48 +206,43 @@ def get_shamsi_date():
 def get_setting(key, default=0):
     return db.get("settings", {}).get(key, default)
 
+# ============================ API Client (بدون محدودیت سرعت) ============================
 session = requests.Session()
 session.headers.update({"Connection": "keep-alive", "Accept-Encoding": "gzip, deflate"})
 
-def api_call(method, data=None, timeout=10):
+def api_call(method, data=None, timeout=5):
+    """ارسال درخواست به API بله بدون هیچ‌گونه محدودیت نرخ."""
     data = data or {}
-    chat_id = data.get("chat_id")
-    limiter = get_chat_limiter(str(chat_id)) if chat_id else None
-    for attempt in range(3):
-        if limiter:
-            wait = limiter.wait_time()
-            if wait > 0: time.sleep(wait)
-            if not limiter.consume(): time.sleep(0.5); continue
-        wait = GLOBAL_LIMITER.wait_time()
-        if wait > 0: time.sleep(wait)
-        GLOBAL_LIMITER.consume()
-        try:
-            r = session.post(f"{BASE_URL}/{method}", data=data, timeout=timeout)
-            resp = r.json()
-            if resp.get("ok"): return resp
-            if resp.get("error_code") == 429:
-                retry_after = resp.get("parameters", {}).get("retry_after", 2)
-                time.sleep(min(retry_after, 10)); continue
+    try:
+        r = session.post(f"{BASE_URL}/{method}", data=data, timeout=timeout)
+        resp = r.json()
+        if resp.get("ok"):
             return resp
-        except requests.RequestException:
-            if attempt < 2: time.sleep(2 ** attempt); continue
-            return {"ok": False, "description": "network error"}
-    return {"ok": False, "description": "rate limit exhausted"}
+        if resp.get("error_code") == 429:
+            retry_after = resp.get("parameters", {}).get("retry_after", 1)
+            time.sleep(min(retry_after, 1))
+            return session.post(f"{BASE_URL}/{method}", data=data, timeout=timeout).json()
+        return resp
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
 
 def send_message(chat_id, text, reply_markup=None):
     data = {"chat_id": chat_id, "text": text}
-    if reply_markup: data["reply_markup"] = json.dumps(reply_markup)
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup)
     data["disable_web_page_preview"] = True
     return api_call("sendMessage", data)
 
 def send_reply(chat_id, reply_to_id, text, reply_markup=None):
     data = {"chat_id": chat_id, "text": text, "reply_to_message_id": reply_to_id}
-    if reply_markup: data["reply_markup"] = json.dumps(reply_markup)
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup)
     return api_call("sendMessage", data)
 
 def edit_message_text(chat_id, message_id, text, reply_markup=None):
     data = {"chat_id": chat_id, "message_id": message_id, "text": text}
-    if reply_markup: data["reply_markup"] = json.dumps(reply_markup)
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup)
     return api_call("editMessageText", data)
 
 def delete_message(chat_id, message_id):
@@ -276,7 +253,8 @@ def forward_message(chat_id, from_chat_id, message_id):
 
 def answer_callback(callback_id, text=None, show_alert=False):
     data = {"callback_query_id": callback_id, "show_alert": show_alert}
-    if text: data["text"] = text
+    if text:
+        data["text"] = text
     return api_call("answerCallbackQuery", data)
 
 def get_chat_member(chat_id, user_id):
@@ -285,13 +263,16 @@ def get_chat_member(chat_id, user_id):
 def get_chat(chat_id):
     return api_call("getChat", {"chat_id": chat_id})
 
+# ============================ عضویت اجباری (با لینک تضمینی) ============================
 def check_membership(chat_id, user_id):
     r = get_chat_member(chat_id, user_id)
     if not r.get("ok"):
         return False
     status = r["result"]["status"]
-    if status in ("member", "administrator", "creator"): return True
-    if status == "restricted": return r["result"].get("is_member", False)
+    if status in ("member", "administrator", "creator"):
+        return True
+    if status == "restricted":
+        return r["result"].get("is_member", False)
     return False
 
 def check_all_joins(user_id):
@@ -305,6 +286,7 @@ def must_join(user_id):
     ]}
     send_message(user_id, "🔒 **برای استفاده از ربات باید عضو بشی!**\n\n⚠️ **حتماً تو هر دو کانال عضو شو!**\n\n1️⃣ کانال اصلی\n2️⃣ کانال دوم\n\n✅ بعد دکمه «عضو شدم» رو بزن.", kb)
 
+# ============================ کیبوردها ============================
 def main_keyboard(user_id=None):
     rows = [
         [{"text": "🪙 کسب سکه"}],
@@ -362,8 +344,10 @@ def limits_keyboard():
 def cancel_keyboard():
     return {"keyboard": [[{"text": "🔙 بازگشت"}]], "resize_keyboard": True}
 
-executor = ThreadPoolExecutor(max_workers=100, thread_name_prefix="worker")
+# ============================ Worker Threads (تعداد بیشتر) ============================
+executor = ThreadPoolExecutor(max_workers=200, thread_name_prefix="worker")
 
+# ============================ توابع پس‌زمینه ============================
 def check_guaranteed_members():
     while True:
         try:
@@ -403,31 +387,19 @@ def check_guaranteed_members():
                         continue
                     tcid = order["chat_id"]
                     r = None
-                    for attempt in range(5):
+                    for attempt in range(3):
                         r = get_chat_member(tcid, int(uid))
                         if r.get("ok"):
                             break
-                        if r.get("error_code") == 404:
-                            break
-                        time.sleep(1)
-                    if r is None:
+                        time.sleep(0.5)
+                    if not r or not r.get("ok"):
                         continue
-                    if not r.get("ok"):
-                        if r.get("error_code") == 404:
-                            is_member = False
-                        else:
-                            continue
+                    res = r["result"]
+                    status = res["status"]
+                    if status in ("member", "administrator", "creator", "restricted"):
+                        is_member = True
                     else:
-                        res = r["result"]
-                        status = res["status"]
-                        if status in ("member", "administrator", "creator"):
-                            is_member = True
-                        elif status == "restricted":
-                            is_member = res.get("is_member", False)
-                        elif status in ("left", "kicked"):
-                            is_member = False
-                        else:
-                            is_member = False
+                        is_member = False
                     if is_member:
                         continue
                     with DB_LOCK:
@@ -556,7 +528,7 @@ def check_vip_expiry():
                         db["vip_users"].pop(uid, None)
                     save_db_async()
                     try:
-                        send_message(int(uid), f"⏰ **VIP شما تموم شد!**\n\nشما به کاربر عادی برگشتید. 🎉\n💡 سکه‌های شما به حالت عادی برگشت.\n🙏 ممنون از استفاده شما.")
+                        send_message(int(uid), "⏰ **VIP شما تموم شد!**\n\nشما به کاربر عادی برگشتید. 🎉\n💡 سکه‌های شما به حالت عادی برگشت.\n🙏 ممنون از استفاده شما.")
                     except Exception:
                         pass
         except Exception:
@@ -663,6 +635,7 @@ def clear_all_pending(user_id):
             db.get(k, {}).pop(user_id, None)
     save_db_async()
 
+# ============================ پردازش Pending ============================
 def process_pending(user_id, chat_id, text, message):
     pur = db.get("pending_unban_request", {}).get(user_id, {})
     if pur.get("step") == "waiting_reason":
@@ -1271,6 +1244,7 @@ def process_pending(user_id, chat_id, text, message):
 
     return False
 
+# ============================ Owner Buttons ============================
 def handle_owner_buttons(user_id, chat_id, text):
     if text == "⚙️ تنظیم سکه":
         send_message(chat_id, "⚙️ **تنظیم سکه**:", settings_keyboard())
@@ -1414,6 +1388,7 @@ def handle_owner_buttons(user_id, chat_id, text):
         return True
     return False
 
+# ============================ Callback Handler ============================
 def handle_callback(callback):
     try:
         callback_id = callback["id"]
@@ -1575,7 +1550,6 @@ def handle_callback(callback):
                         pass
             ms = get_chat_member(tcid, user_id)
             if not ms.get("ok"):
-                # ===== رفع: 404 یعنی عضو نیست =====
                 if ms.get("error_code") == 404:
                     answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
                     type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
@@ -1861,7 +1835,7 @@ app = Flask(__name__)
 
 @app.route("/", methods=["GET"])
 def home():
-    return "🤖 Hypersin Bale Bot (v17) is running!"
+    return "🤖 Hypersin Bale Bot (v18) is running!"
 
 @app.route("/health", methods=["GET"])
 def health():
