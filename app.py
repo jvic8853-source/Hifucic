@@ -11,16 +11,16 @@ from flask import Flask, jsonify, request
 TOKEN = os.getenv("BALE_TOKEN", "11726691:R-3-Dk4ufHBFWRUzHhrggRP8YFQf8DIvx2E")
 BASE_URL = f"https://tapi.bale.ai/bot{TOKEN}"
 OWNER_ID = str(os.getenv("OWNER_ID", "1530477937"))
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@ovovjbj")
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@uvuvuf")
 CHANNEL_LINK = f"https://ble.ir/{CHANNEL_ID.lstrip('@')}"
-CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@uxif8c")
+CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@ibifphi")
 CHANNEL_2_LINK = f"https://ble.ir/{CHANNEL_2_ID.lstrip('@')}"
 BOT_USERNAME = "Idnuedyobot"
 BOT_LINK = f"https://ble.ir/{BOT_USERNAME}"
 RENDER_URL = os.getenv("RENDER_URL", "").strip()
 WEBHOOK_PATH = "/webhook"
 PORT = int(os.getenv("PORT", 10000))
-DB_FILE = "hypersin_bale_v16.json"
+DB_FILE = "hypersin_bale_v17.json"
 DB_LOCK = threading.RLock()
 SAVE_PENDING = False
 
@@ -1575,14 +1575,17 @@ def handle_callback(callback):
                         pass
             ms = get_chat_member(tcid, user_id)
             if not ms.get("ok"):
-                # ===== رفع: به‌جای «خطا در بررسی عضویت»، «هنوز عضو نشدی» =====
-                answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
-                type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
-                kb = {"inline_keyboard": [
-                    [{"text": f"🔗 عضویت در {type_label}", "url": order.get("channel_url", order["link"])}],
-                    [{"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}],
-                ]}
-                send_message(user_id, f"❌ **هنوز عضو نشدی!**\n\n📢 لطفاً اول عضو {type_label} شو، بعد دکمه «✅ عضو شدم» رو بزن.", kb)
+                # ===== رفع: 404 یعنی عضو نیست =====
+                if ms.get("error_code") == 404:
+                    answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
+                    type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
+                    kb = {"inline_keyboard": [
+                        [{"text": f"🔗 عضویت در {type_label}", "url": order.get("channel_url", order["link"])}],
+                        [{"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}],
+                    ]}
+                    send_message(user_id, f"❌ **هنوز عضو نشدی!**\n\n📢 لطفاً اول عضو {type_label} شو، بعد دکمه «✅ عضو شدم» رو بزن.", kb)
+                else:
+                    answer_callback(callback_id, "❌ خطا در بررسی عضویت!", show_alert=True)
                 return
             res = ms["result"]
             status = res["status"]
@@ -1593,7 +1596,6 @@ def handle_callback(callback):
             else:
                 is_member = False
             if not is_member:
-                # ===== نوتیفیکیشن جدید (فقط برای عضو نشده) =====
                 answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
                 type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
                 kb = {"inline_keyboard": [
@@ -1859,7 +1861,7 @@ app = Flask(__name__)
 
 @app.route("/", methods=["GET"])
 def home():
-    return "🤖 Hypersin Bale Bot (v16) is running!"
+    return "🤖 Hypersin Bale Bot (v17) is running!"
 
 @app.route("/health", methods=["GET"])
 def health():
