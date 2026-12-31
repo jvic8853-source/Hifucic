@@ -8,14 +8,14 @@ import requests
 from flask import Flask, jsonify, request
 
 # ============================ تنظیمات ============================
-TOKEN = os.getenv("BALE_TOKEN", "1566501587:EoMh5LxCnnXKV20CVLieInZqa8u-HIJF-Hc")
+TOKEN = os.getenv("BALE_TOKEN", "11726691:R-3-Dk4ufHBFWRUzHhrggRP8YFQf8DIvx2E")
 BASE_URL = f"https://tapi.bale.ai/bot{TOKEN}"
 OWNER_ID = str(os.getenv("OWNER_ID", "1530477937"))
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@ovovjbj")
 CHANNEL_LINK = f"https://ble.ir/{CHANNEL_ID.lstrip('@')}"
 CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@uxif8c")
 CHANNEL_2_LINK = f"https://ble.ir/{CHANNEL_2_ID.lstrip('@')}"
-BOT_USERNAME = "Uhugiuubot"
+BOT_USERNAME = "Idnuedyobot"
 BOT_LINK = f"https://ble.ir/{BOT_USERNAME}"
 RENDER_URL = os.getenv("RENDER_URL", "").strip()
 WEBHOOK_PATH = "/webhook"
@@ -50,8 +50,6 @@ WHEEL_PRIZES = [
     {"emoji": "🎵", "coins": 0, "weight": 5},
 ]
 
-# ============================ Rate Limiter (طبق مستندات بله) ============================
-# مستندات: 20 پیام/ثانیه سراسری، 1 پیام/ثانیه هر چت، 120 پیام/دقیقه هر چت
 class TokenBucket:
     def __init__(self, rate, capacity):
         self.rate = rate; self.capacity = capacity; self.tokens = capacity
@@ -71,17 +69,16 @@ class TokenBucket:
             self.last = now
             return max(0.0, (n - self.tokens) / self.rate) if self.tokens < n else 0.0
 
-GLOBAL_LIMITER = TokenBucket(1.0, 20)  # 20 پیام/ثانیه سراسری
+GLOBAL_LIMITER = TokenBucket(1.0, 20)
 CHAT_LIMITERS = {}
 CHAT_LIMITER_LOCK = threading.Lock()
 
 def get_chat_limiter(chat_id):
     with CHAT_LIMITER_LOCK:
         if chat_id not in CHAT_LIMITERS:
-            CHAT_LIMITERS[chat_id] = TokenBucket(1.0, 2)  # 2 توکن، refill 1/ثانیه
+            CHAT_LIMITERS[chat_id] = TokenBucket(1.0, 2)
         return CHAT_LIMITERS[chat_id]
 
-# ============================ Store ============================
 def default_user():
     return {
         "coins": 0, "joined": False, "got_start_gift": False,
@@ -171,7 +168,6 @@ def save_worker():
 def save_db():
     save_db_async()
 
-# ============================ Helpers ============================
 def get_user(user_id):
     uid = str(user_id)
     with DB_LOCK:
@@ -228,7 +224,6 @@ def get_shamsi_date():
 def get_setting(key, default=0):
     return db.get("settings", {}).get(key, default)
 
-# ============================ API Client ============================
 session = requests.Session()
 session.headers.update({"Connection": "keep-alive", "Accept-Encoding": "gzip, deflate"})
 
@@ -290,7 +285,6 @@ def get_chat_member(chat_id, user_id):
 def get_chat(chat_id):
     return api_call("getChat", {"chat_id": chat_id})
 
-# ============================ عضویت اجباری ============================
 def check_membership(chat_id, user_id):
     r = get_chat_member(chat_id, user_id)
     if not r.get("ok"):
@@ -311,7 +305,6 @@ def must_join(user_id):
     ]}
     send_message(user_id, "🔒 **برای استفاده از ربات باید عضو بشی!**\n\n⚠️ **حتماً تو هر دو کانال عضو شو!**\n\n1️⃣ کانال اصلی\n2️⃣ کانال دوم\n\n✅ بعد دکمه «عضو شدم» رو بزن.", kb)
 
-# ============================ کیبوردها ============================
 def main_keyboard(user_id=None):
     rows = [
         [{"text": "🪙 کسب سکه"}],
@@ -369,11 +362,9 @@ def limits_keyboard():
 def cancel_keyboard():
     return {"keyboard": [[{"text": "🔙 بازگشت"}]], "resize_keyboard": True}
 
-# ============================ Worker Threads ============================
 executor = ThreadPoolExecutor(max_workers=100, thread_name_prefix="worker")
 
 def check_guaranteed_members():
-    """بررسی ترک کانال/گروه قبل از اتمام مدت تضمینی - v16 (دست‌نخورده از v13)"""
     while True:
         try:
             time.sleep(3)
@@ -466,7 +457,6 @@ def check_guaranteed_members():
             print(f"⚠️ خطا guaranteed: {e}")
 
 def check_admin_orders():
-    """بررسی حذف ادمینی ربات - v16 (رفع باگ 404/403)"""
     while True:
         try:
             time.sleep(3)
@@ -513,7 +503,6 @@ def check_admin_orders():
                     if str(tcid) in db.get("group_targets", {}):
                         db["group_targets"].pop(str(tcid), None)
                 save_db_async()
-                # ===== پیام به مالک با دو دکمه شیشه‌ای =====
                 kb_owner = {"inline_keyboard": [
                     [{"text": "💬 پیام به کاربر", "callback_data": f"msg_to_user_{owner}"}],
                     [{"text": "🚫 مسدود کردن", "callback_data": f"ban_user_{owner}"}],
@@ -662,7 +651,6 @@ def forward_to_all_worker(owner_id, from_chat_id, message_id):
             except Exception: pass
     send_message(owner_id, f"🚀 **هدایت کامل شد!**\n\n✅ موفق: {sent}\n❌ ناموفق: {failed}\n📊 کل: {total}", owner_keyboard())
 
-# ============================ Pending Helpers ============================
 def set_pending(user_id, key, value):
     with DB_LOCK:
         db.setdefault(key, {})[user_id] = value
@@ -675,7 +663,6 @@ def clear_all_pending(user_id):
             db.get(k, {}).pop(user_id, None)
     save_db_async()
 
-# ============================ Pending Processor ============================
 def process_pending(user_id, chat_id, text, message):
     pur = db.get("pending_unban_request", {}).get(user_id, {})
     if pur.get("step") == "waiting_reason":
@@ -1206,7 +1193,6 @@ def process_pending(user_id, chat_id, text, message):
 
     pfa = db.get("pending_forward_all", {}).get(user_id, {})
     if pfa.get("step") == "waiting_forward":
-        # ===== رفع باگ: from_chat_id = chat_id (نه forward_from_chat) =====
         from_chat_id = chat_id
         msg_id = message["message_id"]
         clear_all_pending(user_id)
@@ -1285,7 +1271,6 @@ def process_pending(user_id, chat_id, text, message):
 
     return False
 
-# ============================ Owner Buttons ============================
 def handle_owner_buttons(user_id, chat_id, text):
     if text == "⚙️ تنظیم سکه":
         send_message(chat_id, "⚙️ **تنظیم سکه**:", settings_keyboard())
@@ -1429,7 +1414,6 @@ def handle_owner_buttons(user_id, chat_id, text):
         return True
     return False
 
-# ============================ Callback Handler ============================
 def handle_callback(callback):
     try:
         callback_id = callback["id"]
@@ -1479,7 +1463,6 @@ def handle_callback(callback):
             send_message(user_id, "🏠 **منوی اصلی:**", main_keyboard(user_id))
             return
         if data == "copy_id":
-            # ===== کپی آیدی با copy_text (طبق مستندات بله) =====
             answer_callback(callback_id, "✅ آیدی کپی شد!", show_alert=True)
             return
         if data == "spin_wheel":
@@ -1592,7 +1575,15 @@ def handle_callback(callback):
                         pass
             ms = get_chat_member(tcid, user_id)
             if not ms.get("ok"):
-                answer_callback(callback_id, "❌ خطا در بررسی عضویت!", show_alert=True); return
+                # ===== رفع: به‌جای «خطا در بررسی عضویت»، «هنوز عضو نشدی» =====
+                answer_callback(callback_id, "❌ هنوز عضو نشدی!", show_alert=True)
+                type_label = "کانال" if order.get("chat_type") == "channel" else "گروه"
+                kb = {"inline_keyboard": [
+                    [{"text": f"🔗 عضویت در {type_label}", "url": order.get("channel_url", order["link"])}],
+                    [{"text": "✅ عضو شدم", "callback_data": f"mjoin_{mid}"}],
+                ]}
+                send_message(user_id, f"❌ **هنوز عضو نشدی!**\n\n📢 لطفاً اول عضو {type_label} شو، بعد دکمه «✅ عضو شدم» رو بزن.", kb)
+                return
             res = ms["result"]
             status = res["status"]
             if status in ("member", "administrator", "creator"):
@@ -1611,7 +1602,6 @@ def handle_callback(callback):
                 ]}
                 send_message(user_id, f"❌ **هنوز عضو نشدی!**\n\n📢 لطفاً اول عضو {type_label} شو، بعد دکمه «✅ عضو شدم» رو بزن.", kb)
                 return
-            # ===== عضو شد - پاداش با در نظر گرفتن VIP =====
             with DB_LOCK:
                 db["member_records"].setdefault(mid, []).append(str(user_id))
                 order["seen_count"] += 1
